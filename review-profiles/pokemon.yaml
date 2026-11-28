@@ -1,0 +1,10 @@
+reviewers:
+  - agent: pragmatic-programmer-reviewer
+    prompt: |
+      Focus on user-visible correctness and unnecessary complexity.
+      Identify abstractions that make small product changes harder.
+
+  - agent: philosophy-of-software-design-reviewer
+    prompt: |
+      Focus on whether domain rules are easy to locate and understand.
+      Flag changes that spread one business rule across multiple modules.

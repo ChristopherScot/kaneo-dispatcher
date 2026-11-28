@@ -254,6 +254,78 @@ heavy payload while retaining digests; uncertain commands keep it for recovery.
 The latest command record is retained per task; historical exact prompts live
 in the worker PVC archive, not an unbounded server-side history.
 
+### Project review profiles
+
+Each project can select a review profile independently of its flow:
+
+```yaml
+env:
+    KANEO_PROJECTS: |
+        [
+          {"id": "pwz0urubiajnchag39tcbjkl", "reviewProfile": "general"},
+          {"id": "wof8wnz2oryl18f4o326ki3x", "reviewProfile": "pokemon"}
+        ]
+```
+
+Omitting `reviewProfile` selects the reserved built-in `general` profile, including
+with legacy `KANEO_PROJECT_ID`. It retains the existing panel: Go Idioms,
+100 Go Mistakes, Pragmatic Programmer and Philosophy of Software Design for Go;
+the latter two for other repositories. Profiles affect only merge-stage reviews.
+Author/test prompts and flow transitions remain the same.
+
+Add or edit `review-profiles/<name>.yaml` to select specialists and give each an
+individual assignment. For example, the included `pokemon` profile starts with:
+
+```yaml
+reviewers:
+  - agent: pragmatic-programmer-reviewer
+    prompt: |
+      Focus on user-visible correctness and unnecessary complexity.
+      Identify abstractions that make small product changes harder.
+  - agent: philosophy-of-software-design-reviewer
+    prompt: |
+      Focus on whether domain rules are easy to locate and understand.
+      Flag changes that spread one business rule across multiple modules.
+```
+
+Custom profiles select every listed agent in the declared order. Use the installed
+Claude agent names. Each assignment supplements that agent's full original charter
+and required reference material. Shared instructions require the coordinator to
+wait for all selected reviewers, assess their findings, and return `NO-MERGE` if
+a reviewer or its required references are unavailable or review is incomplete.
+Agent availability is checked by the coordinator; startup validates names and
+configuration, not the contents of worker installations. Per-reviewer completion
+receipts are not enforced by the command protocol.
+
+Profile and agent identifiers use lowercase letters, digits, `_` and `-`, starting
+with a letter or digit. `general` cannot be overridden. Startup rejects unknown
+profile references, unknown YAML fields, extra documents, empty assignments and
+empty or duplicate reviewer lists. Assignments are trusted templates supporting
+`{{task}}`, `{{repo}}`, `{{branch}}`, `{{head_sha}}`, `{{pr}}`, `{{board_url}}`,
+`{{workspace}}` and `{{verdict_file}}`; other placeholder names are rejected.
+Dollar signs are literal. Ticket/comment text remains separate data.
+
+Profile files are embedded in the dispatcher binary. Build and deploy the dispatcher
+after editing them; select the profile in `config.yaml`, run `homelabctl render`,
+and deploy the generated configuration. Existing workers support these prompts
+without a worker image update, provided the selected agents and references are
+installed. The example above is opt-in; the shipped deployment keeps `general`.
+
+For the first profile-capable rollout, keep every project on `general` until all
+older dispatcher replicas are gone, then enable custom profiles. Older binaries
+can erase `reviewProfile` and `reviewProfileDigest` when rewriting a command,
+although the frozen prompt remains intact. Before rolling back to a pre-profile
+image, remove profile selections from configuration, settle outstanding custom
+reviews, and archive their command metadata if it must be retained.
+
+An issued merge command freezes the assembled instructions and records
+`reviewProfile` and `reviewProfileDigest` in its `kaneo-commands` entry. These fields
+survive payload cleanup. The profile digest hashes the exact YAML bytes (the
+built-in panel text for `general`); `templateDigest` hashes the assembled template,
+and `digest` hashes the full payload. Fetches and retries of an existing command
+keep that snapshot after configuration changes or restarts. Newly issued commands
+use the new selection. Installed charter/reference contents are not snapshotted.
+
 ## Go worker
 
 `cmd/kaneo-worker` runs one command in an existing session pod:
