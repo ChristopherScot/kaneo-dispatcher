@@ -171,6 +171,40 @@ func TestCancelledTestCleansUpAndReportsBlocked(t *testing.T) {
 	}
 }
 
+func TestUnconfirmedCIEscalatesBeforeMerge(t *testing.T) {
+	for _, stage := range []string{"test", "merge"} {
+		for _, checks := range []string{
+			`{"total_count":0,"check_runs":[]}`,
+			`{"total_count":2,"check_runs":[{"status":"completed","conclusion":"success"}]}`,
+		} {
+			t.Run(stage+"/"+checks, func(t *testing.T) {
+				r, reports := stageFixture(t, stage, `printf PASS > "$STAGE_ARCHIVE/verdict.txt"
+printf '%s' '{"type":"result","is_error":false,"result":"validated"}'`, nil)
+				t.Setenv("CI_CHECKS", checks)
+				stageTool(t, r, "git", `if [ "$1" = rev-parse ]; then printf head; fi`)
+				stageTool(t, r, "gh", `case "$*" in
+ *'/check-runs?'*) printf '%s' "$CI_CHECKS" ;;
+ *'/status'*) printf '%s' '{"total_count":1,"statuses":[{"context":"nightly/integration","state":"success"}]}' ;;
+ *) printf '{}' ;;
+esac`)
+				var err error
+				if stage == "test" {
+					err = r.test(t.Context())
+				} else {
+					err = r.merge(t.Context())
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := reports()
+				if len(got) != 2 || got[0].Event != "note" || !strings.Contains(got[0].Message, "head") || got[1].Event != stage+"-blocked" {
+					t.Fatalf("unconfirmed CI must report its reason and stop retries: %+v", got)
+				}
+			})
+		}
+	}
+}
+
 func TestMergeAuthorizationAndDurableReceipt(t *testing.T) {
 	for _, uncertain := range []bool{false, true} {
 		t.Run(fmt.Sprint("uncertain=", uncertain), func(t *testing.T) {

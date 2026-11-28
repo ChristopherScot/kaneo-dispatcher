@@ -34,6 +34,9 @@ func (r *runner) merge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if state == "unknown" {
+		return r.block(ctx, "CI could not be confirmed for "+r.payload.HeadSHA+" before review. Ensure independent CI runs for this change and its merge commit, then return the card to Mergeable. No merge was attempted.")
+	}
 	if state != "success" {
 		return fmt.Errorf("CI is %s; merge held", state)
 	}

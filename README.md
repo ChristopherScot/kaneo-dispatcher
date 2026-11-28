@@ -236,7 +236,12 @@ command. Archive directories and records are synced before work depends on them.
 
 Workers send structured rework notes; the dispatcher formats the historical
 receipt that its retry counter recognizes. Workers no longer know the receipt
-headline. Unknown, incomplete or truncated CI observations hold the command.
+headline. Before merge, unknown, incomplete or truncated CI observations move
+the card to Needs Human Review with a recovery note instead of repeatedly
+running the same test. Pending CI still holds the command for a later retry.
+Repositories must run independent CI on every eligible PR and its merge commit,
+including documentation-only changes; the worker's own integration status is
+not independent CI. Post-merge uncertainty still requires explicit recovery.
 
 Build with `make worker`; the companion homelab Dockerfile builds this command
 from a reviewed source commit. Deploy the service before the matching worker
