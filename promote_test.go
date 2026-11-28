@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 )
@@ -11,8 +10,9 @@ import (
 // A rate_limit_event as Claude Code 2.1 printed it in claude-session-1.
 const capturedUsage = `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1795849200,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"no_limits_configured","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.6,"resetsAt":1795849200,"status":"allowed"},"seven_day":{"utilization":0.5,"resetsAt":1796036400,"status":"allowed"}}},"uuid":"u","session_id":"s"}`
 
-// promotable sets up a fixture whose work account is nearly unused.
+// promotable is a fixture whose work account is nearly unused.
 func promotable(t *testing.T) *fixture {
+	t.Helper()
 	f := newFixture(t)
 	f.d.minRemaining = 0.5
 	f.setUsage(0.1, 0.1)
@@ -29,12 +29,33 @@ func (f *fixture) promote(dry bool) promotion {
 	f.t.Helper()
 	p, err := f.d.promote(f.t.Context(), dry)
 	if err != nil {
-		f.t.Fatalf("promote: %v", err)
+		f.t.Fatalf("promote(dry=%v) error = %v", dry, err)
 	}
 	return p
 }
 
 func (f *fixture) status(id string) any { return f.kaneo.tasks[id]["status"] }
+
+// wantColumns checks where each named card is.
+func (f *fixture) wantColumns(want map[string]string) {
+	f.t.Helper()
+	for id, column := range want {
+		if got := f.status(id); got != column {
+			f.t.Errorf("card %s is in %v, want %s", id, got, column)
+		}
+	}
+}
+
+func (f *fixture) saveRecord(key string, value any) {
+	f.t.Helper()
+	cm, err := f.d.commandStore(f.t.Context())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.d.saveCommandRecord(f.t.Context(), cm, key, value); err != nil {
+		f.t.Fatalf("saveCommandRecord(%s) error = %v", key, err)
+	}
+}
 
 func TestPromoteMovesHighestPriorityThenOldest(t *testing.T) {
 	f := promotable(t)
@@ -42,12 +63,10 @@ func TestPromoteMovesHighestPriorityThenOldest(t *testing.T) {
 	f.enqueue("low", backlogColumn, "low", base)
 	f.enqueue("high-new", backlogColumn, "high", base.Add(time.Minute))
 	f.enqueue("high-old", backlogColumn, "high", base)
-	p := f.promote(false)
-	if !strings.HasPrefix(p.promoted, "proj: high-old") || f.status("high-old") != authorColumn {
-		t.Fatalf("promoted %q; high-old is %v", p.promoted, f.status("high-old"))
-	}
-	if f.status("high-new") != backlogColumn || f.status("low") != backlogColumn || f.kaneo.puts != 1 {
-		t.Fatalf("more than one card moved: %d puts", f.kaneo.puts)
+	f.promote(false)
+	f.wantColumns(map[string]string{"high-old": authorColumn, "high-new": backlogColumn, "low": backlogColumn})
+	if f.kaneo.puts != 1 {
+		t.Errorf("promote made %d moves, want 1", f.kaneo.puts)
 	}
 }
 
@@ -57,9 +76,8 @@ func TestPromoteHoldsWhileAnyActiveColumnHasWork(t *testing.T) {
 			f := promotable(t)
 			f.enqueue("waiting", backlogColumn, "urgent", time.Now())
 			f.enqueue("working", column, "low", time.Now())
-			if p := f.promote(false); p.held == "" || f.status("waiting") != backlogColumn {
-				t.Fatalf("promoted while %s had work: %+v", column, p)
-			}
+			f.promote(false)
+			f.wantColumns(map[string]string{"waiting": backlogColumn})
 			f.wantUntouched()
 		})
 	}
@@ -70,28 +88,35 @@ func TestPromoteIgnoresParkedAndFinishedCards(t *testing.T) {
 	f.enqueue("parked", "needs-human-review", "urgent", time.Now())
 	f.enqueue("finished", "done", "urgent", time.Now())
 	f.enqueue("next", backlogColumn, "low", time.Now())
-	if f.promote(false); f.status("next") != authorColumn {
-		t.Fatal("parked or finished cards blocked promotion")
-	}
+	f.promote(false)
+	f.wantColumns(map[string]string{"next": authorColumn})
 }
 
-func TestPromoteRequiresHalfOfBothWindows(t *testing.T) {
+func TestPromoteRequiresMoreThanTheThresholdLeftInBothWindows(t *testing.T) {
 	for _, tc := range []struct {
+		name               string
+		minRemaining       float64
 		fiveHour, sevenDay float64
 		moves              bool
 	}{
-		{0.49, 0.49, true},
-		{0.5, 0.1, false},
-		{0.1, 0.5, false},
-		{0.9, 0.9, false},
+		{"both under half used", 0.5, 0.49, 0.49, true},
+		{"five-hour at half", 0.5, 0.5, 0.1, false},
+		{"seven-day at half", 0.5, 0.1, 0.5, false},
+		{"both mostly used", 0.5, 0.9, 0.9, false},
+		{"exactly at a 30% threshold", 0.3, 0.7, 0.1, false},
+		{"just under a 30% threshold", 0.3, 0.6999, 0.1, true},
+		{"exactly at a 20% threshold", 0.2, 0.1, 0.8, false},
 	} {
-		f := promotable(t)
-		f.setUsage(tc.fiveHour, tc.sevenDay)
-		f.enqueue("c", backlogColumn, "medium", time.Now())
-		f.promote(false)
-		if moved := f.status("c") == authorColumn; moved != tc.moves {
-			t.Errorf("usage %.2f/%.2f: moved=%v, want %v", tc.fiveHour, tc.sevenDay, moved, tc.moves)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			f := promotable(t)
+			f.d.minRemaining = tc.minRemaining
+			f.setUsage(tc.fiveHour, tc.sevenDay)
+			f.enqueue("c", backlogColumn, "medium", time.Now())
+			f.promote(false)
+			if moved := f.status("c") == authorColumn; moved != tc.moves {
+				t.Errorf("used %.4f/%.4f with %.0f%% required: moved = %v, want %v", tc.fiveHour, tc.sevenDay, tc.minRemaining*100, moved, tc.moves)
+			}
+		})
 	}
 }
 
@@ -99,35 +124,83 @@ func TestPromoteFailsClosedWhenUsageIsUnreadable(t *testing.T) {
 	f := promotable(t)
 	f.d.usage = func(context.Context, string) (claudeUsage, error) { return claudeUsage{}, errors.New("probe exited 1") }
 	f.enqueue("c", backlogColumn, "medium", time.Now())
-	if _, err := f.d.promote(t.Context(), false); err == nil || f.status("c") != backlogColumn {
-		t.Fatalf("promoted without a usage reading: %v", err)
+	if _, err := f.d.promote(t.Context(), false); err == nil {
+		t.Error("promote() error = nil without a usage reading, want error")
 	}
+	f.wantColumns(map[string]string{"c": backlogColumn})
 }
 
 func TestPromoteHoldsWhileAPodIsRunningAStage(t *testing.T) {
 	f := promotable(t)
 	f.pods.busy = true
 	f.enqueue("c", backlogColumn, "medium", time.Now())
-	if p := f.promote(false); p.held == "" || f.status("c") != backlogColumn {
-		t.Fatalf("promoted beside a running worker: %+v", p)
-	}
+	f.promote(false)
+	f.wantColumns(map[string]string{"c": backlogColumn})
 }
 
 func TestPromoteHoldsWhileACommandIsUnacknowledged(t *testing.T) {
 	f := promotable(t)
-	cm, err := f.d.commandStore(t.Context())
+	f.saveRecord("elsewhere", &workerCommand{ID: "cmd", Repo: "TestOwner/testrepo", Stage: "test", Phase: "issued", Column: "in-review", IssuedAt: time.Now()})
+	f.enqueue("c", backlogColumn, "medium", time.Now())
+	f.promote(false)
+	f.wantColumns(map[string]string{"c": backlogColumn})
+	f.wantUntouched()
+}
+
+func TestPromoteReportsACorruptCommandStoreAsAnError(t *testing.T) {
+	f := promotable(t)
+	f.saveRecord("corrupt", map[string]string{"not": "a command"})
+	f.enqueue("c", backlogColumn, "medium", time.Now())
+	if _, err := f.d.promote(t.Context(), false); err == nil {
+		t.Error("promote() error = nil with a corrupt command record, want error")
+	}
+	f.wantColumns(map[string]string{"c": backlogColumn})
+}
+
+func TestPromoteRechecksIdlenessAfterTheSlowSteps(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("c", backlogColumn, "medium", time.Now())
+	f.d.usage = func(context.Context, string) (claudeUsage, error) {
+		// A human drags a card in while the probe runs.
+		f.kaneo.mu.Lock()
+		defer f.kaneo.mu.Unlock()
+		f.kaneo.tasks["dragged"] = map[string]any{"id": "dragged", "projectId": "proj", "status": authorColumn, "createdAt": ago(time.Minute)}
+		return claudeUsage{FiveHour: usageWindow{Utilization: 0.1}, SevenDay: usageWindow{Utilization: 0.1}}, nil
+	}
+	f.promote(false)
+	f.wantColumns(map[string]string{"c": backlogColumn})
+}
+
+func TestPromoteMovesAtMostOneCardPerDay(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("first", backlogColumn, "high", time.Now().Add(-time.Hour))
+	f.enqueue("second", backlogColumn, "low", time.Now())
+	f.promote(false)
+	// The first card finishes quickly, leaving the board idle again.
+	f.kaneo.tasks["first"]["status"] = "done"
+	f.promote(false)
+	f.wantColumns(map[string]string{"first": "done", "second": backlogColumn})
+}
+
+func TestPromoteClaimsTodayOnlyOnce(t *testing.T) {
+	f := promotable(t)
+	f.saveRecord("unrelated", "x") // the store exists, so both replicas update it
+	today := time.Now().UTC().Format(time.DateOnly)
+	first, err := f.d.commandStore(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	issued := &workerCommand{ID: "cmd", Repo: "TestOwner/testrepo", Stage: "test", Phase: "issued", Column: "in-review", IssuedAt: time.Now()}
-	if err := f.d.saveCommandRecord(t.Context(), cm, "elsewhere", issued); err != nil {
+	// A second replica reads the store before the first claim lands.
+	stale, err := f.d.commandStore(t.Context())
+	if err != nil {
 		t.Fatal(err)
 	}
-	f.enqueue("c", backlogColumn, "medium", time.Now())
-	if p := f.promote(false); p.held == "" || f.status("c") != backlogColumn {
-		t.Fatalf("promoted with an open command: %+v", p)
+	if err := f.d.claimPromotion(t.Context(), first, today); err != nil {
+		t.Fatalf("first claimPromotion() error = %v", err)
 	}
-	f.wantUntouched()
+	if err := f.d.claimPromotion(t.Context(), stale, today); !errors.Is(err, errAlreadyPromoted) {
+		t.Errorf("racing claimPromotion() error = %v, want errAlreadyPromoted", err)
+	}
 }
 
 func TestPromoteSkipsCardsThatAreNotFreshStandaloneWork(t *testing.T) {
@@ -139,81 +212,54 @@ func TestPromoteSkipsCardsThatAreNotFreshStandaloneWork(t *testing.T) {
 	f.enqueue("foreign", backlogColumn, "urgent", time.Now())
 	f.kaneo.labels["foreign"] = []string{"repo:SomeoneElse/repo"}
 	f.enqueue("failed", backlogColumn, "urgent", time.Now())
+	f.saveRecord("failed", &workerCommand{ID: "old", Repo: "TestOwner/testrepo", Stage: "author", Phase: "finished", Column: authorColumn, Outcome: "author-failed"})
 	f.enqueue("moved", backlogColumn, "urgent", time.Now())
-	cm, err := f.d.commandStore(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	failed := &workerCommand{ID: "old", Repo: "TestOwner/testrepo", Stage: "author", Phase: "finished", Column: authorColumn, Outcome: "author-failed"}
-	if err := f.d.saveCommandRecord(t.Context(), cm, "failed", failed); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.d.saveCommandRecord(t.Context(), cm, "move.moved", &workflowMove{Task: "moved", From: authorColumn, To: backlogColumn}); err != nil {
-		t.Fatal(err)
-	}
+	f.saveRecord(moveKey("moved"), &workflowMove{Task: "moved", From: authorColumn, To: backlogColumn})
 	f.enqueue("parent", backlogColumn, "urgent", time.Now())
 	f.enqueue("child", backlogColumn, "urgent", time.Now())
 	f.kaneo.relations = []taskRelation{{Type: "subtask", Source: "parent", Target: "child"}}
-
-	if p := f.promote(false); p.held != "no eligible backlog card" {
-		t.Fatalf("promoted an ineligible card: %+v", p)
-	}
-	f.wantUntouched()
 	f.enqueue("fresh", backlogColumn, "low", time.Now())
-	if f.promote(false); f.status("fresh") != authorColumn {
-		t.Fatal("a fresh card behind ineligible ones was not promoted")
-	}
+
+	f.promote(false)
+	f.wantColumns(map[string]string{
+		"fresh": authorColumn, "manual": backlogColumn, "unlabelled": backlogColumn, "foreign": backlogColumn,
+		"failed": backlogColumn, "moved": backlogColumn, "parent": backlogColumn, "child": backlogColumn,
+	})
 }
 
-func TestPromoteDryRunMovesNothing(t *testing.T) {
+func TestPromoteWithNoEligibleCardLeavesThePodsAsleep(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("manual", backlogColumn, "urgent", time.Now())
+	f.kaneo.labels["manual"] = append(f.kaneo.labels["manual"], manualLabel)
+	if p := f.promote(false); p.promoted != "" {
+		t.Errorf("promote() promoted %q, want nothing", p.promoted)
+	}
+	f.wantUntouched()
+}
+
+func TestPromoteDryRunClaimsAndMovesNothing(t *testing.T) {
 	f := promotable(t)
 	f.enqueue("c", backlogColumn, "medium", time.Now())
-	if p := f.promote(true); p.promoted == "" || f.kaneo.puts != 0 || f.status("c") != backlogColumn {
-		t.Fatalf("dry run: %+v, %d puts", p, f.kaneo.puts)
+	f.promote(true)
+	f.wantColumns(map[string]string{"c": backlogColumn})
+	if f.kaneo.puts != 0 {
+		t.Errorf("dry run made %d moves, want 0", f.kaneo.puts)
 	}
+	f.promote(false)
+	f.wantColumns(map[string]string{"c": authorColumn})
 }
 
 func TestPromoteRouteRequiresSignature(t *testing.T) {
 	f := promotable(t)
 	f.enqueue("c", backlogColumn, "medium", time.Now())
-	if w := f.post("/promote", ""); w.Code != 401 || f.status("c") != backlogColumn {
-		t.Fatalf("unsigned promote answered %d", w.Code)
+	if w := f.post("/promote", ""); w.Code != 401 {
+		t.Errorf("unsigned POST /promote = %d, want 401", w.Code)
 	}
-	if w := f.signed("/promote", ""); w.Code != 202 || f.status("c") != authorColumn {
-		t.Fatalf("signed promote answered %d; card is %v", w.Code, f.status("c"))
+	f.wantColumns(map[string]string{"c": backlogColumn})
+	if w := f.signed("/promote", ""); w.Code != 202 {
+		t.Errorf("signed POST /promote = %d, want 202", w.Code)
 	}
-}
-
-func TestParseUsageReadsClaudeCodeEvent(t *testing.T) {
-	u, err := parseUsage([]byte(capturedUsage + "\n"))
-	if err != nil || u.FiveHour.Utilization != 0.6 || u.SevenDay.Utilization != 0.5 {
-		t.Fatalf("%+v %v", u, err)
-	}
-	if u.allows(0.5) {
-		t.Fatal("60% used leaves less than half")
-	}
-}
-
-func TestParseUsageRejectsIncompleteReports(t *testing.T) {
-	for _, line := range []string{
-		``,
-		`{"type":"result"}`,
-		`{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.1}}}}`,
-		`{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":-1},"seven_day":{"utilization":0.1}}}}`,
-	} {
-		if _, err := parseUsage([]byte(line)); err == nil {
-			t.Errorf("accepted %q", line)
-		}
-	}
-}
-
-func TestBacklogPromotionIsTheOnlyAutomatedExitFromBacklogBesidesWorkflows(t *testing.T) {
-	if got, err := fsmEvent(t.Context(), newTicketFSM(backlogColumn), "backlog-promoted"); err != nil || got != authorColumn {
-		t.Fatalf("backlog-promoted: %v %v", got, err)
-	}
-	if _, err := fsmEvent(t.Context(), newTicketFSM("in-review"), "backlog-promoted"); err == nil {
-		t.Fatal("backlog-promoted accepted outside backlog")
-	}
+	f.wantColumns(map[string]string{"c": authorColumn})
 }
 
 func TestPromoteHoldsWhenAnotherBoardIsBusy(t *testing.T) {
@@ -221,9 +267,8 @@ func TestPromoteHoldsWhenAnotherBoardIsBusy(t *testing.T) {
 	f.addProject("second")
 	f.enqueue("waiting", backlogColumn, "urgent", time.Now())
 	f.enqueueProject("second", "working", "in-review", "low", time.Now())
-	if p := f.promote(false); !strings.HasPrefix(p.held, "second: pipeline busy") || f.status("waiting") != backlogColumn {
-		t.Fatalf("promoted while another board shares the pods: %+v", p)
-	}
+	f.promote(false)
+	f.wantColumns(map[string]string{"waiting": backlogColumn})
 	f.wantUntouched()
 }
 
@@ -234,11 +279,41 @@ func TestPromotePicksTheBestCardAcrossBoards(t *testing.T) {
 	f.enqueue("first-board-high", backlogColumn, "high", base)
 	f.enqueueProject("second", "second-board-urgent", backlogColumn, "urgent", base.Add(time.Minute))
 	f.enqueueProject("unlisted", "unlisted-urgent", backlogColumn, "urgent", base.Add(-time.Hour))
-	p := f.promote(false)
-	if !strings.HasPrefix(p.promoted, "second: second-board-urgent") || f.status("second-board-urgent") != authorColumn {
-		t.Fatalf("promoted %q", p.promoted)
+	f.promote(false)
+	f.wantColumns(map[string]string{"second-board-urgent": authorColumn, "first-board-high": backlogColumn, "unlisted-urgent": backlogColumn})
+}
+
+func TestParseUsageReadsClaudeCodeEvent(t *testing.T) {
+	u, err := parseUsage([]byte(capturedUsage + "\n"))
+	if err != nil {
+		t.Fatalf("parseUsage(captured) error = %v", err)
 	}
-	if f.status("first-board-high") != backlogColumn || f.status("unlisted-urgent") != backlogColumn || f.kaneo.puts != 1 {
-		t.Fatal("more than one card, or an unlisted board's card, moved")
+	if u.FiveHour.Utilization != 0.6 || u.SevenDay.Utilization != 0.5 {
+		t.Errorf("parseUsage(captured) = %+v, want five_hour 0.6, seven_day 0.5", u)
+	}
+}
+
+func TestParseUsageRejectsIncompleteReports(t *testing.T) {
+	for name, line := range map[string]string{
+		"empty":              ``,
+		"another event":      `{"type":"result"}`,
+		"no seven-day":       `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.1}}}}`,
+		"negative":           `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":-1},"seven_day":{"utilization":0.1}}}}`,
+		"percent, not share": `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":60},"seven_day":{"utilization":50}}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if u, err := parseUsage([]byte(line)); err == nil {
+				t.Errorf("parseUsage(%q) = %+v, nil error; want error", line, u)
+			}
+		})
+	}
+}
+
+func TestBacklogPromotedEventOnlyLeavesBacklog(t *testing.T) {
+	if got, err := fsmEvent(t.Context(), newTicketFSM(backlogColumn), "backlog-promoted"); err != nil || got != authorColumn {
+		t.Errorf("backlog-promoted from backlog = %q, %v; want %q, nil", got, err, authorColumn)
+	}
+	if _, err := fsmEvent(t.Context(), newTicketFSM("in-review"), "backlog-promoted"); err == nil {
+		t.Error("backlog-promoted from in-review error = nil, want error")
 	}
 }

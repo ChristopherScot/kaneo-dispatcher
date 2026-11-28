@@ -204,7 +204,7 @@ func (d *dispatcher) mergedWork(ctx context.Context, id string) (*pullRequest, e
 	if err != nil {
 		return nil, err
 	}
-	if raw := cm.Data["reverted."+id]; raw != "" {
+	if raw := cm.Data[revertedPrefix+id]; raw != "" {
 		var invalidated int
 		if err := json.Unmarshal([]byte(raw), &invalidated); err != nil {
 			return nil, err

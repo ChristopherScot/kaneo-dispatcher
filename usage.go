@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"time"
 )
 
@@ -33,10 +34,15 @@ type claudeUsage struct {
 	SevenDay usageWindow
 }
 
-// allows is true when both windows have more than minRemaining left.
+// allows is true when both windows have more than minRemaining left. The
+// comparison is in whole basis points, so a reading exactly at the limit is
+// decided the same way whatever the threshold, not by float rounding.
 func (u claudeUsage) allows(minRemaining float64) bool {
-	return 1-u.FiveHour.Utilization > minRemaining && 1-u.SevenDay.Utilization > minRemaining
+	limit := basisPoints(1 - minRemaining)
+	return basisPoints(u.FiveHour.Utilization) < limit && basisPoints(u.SevenDay.Utilization) < limit
 }
+
+func basisPoints(share float64) int64 { return int64(math.Round(share * 10000)) }
 
 // parseUsage reads Claude Code's rate_limit_event line. A missing window is
 // an error, never zero usage: the promotion gate must fail closed.
@@ -60,9 +66,11 @@ func parseUsage(line []byte) (claudeUsage, error) {
 	if w.FiveHour == nil || w.SevenDay == nil {
 		return claudeUsage{}, errors.New("usage report is missing the five_hour or seven_day window")
 	}
+	// A share outside 0-1 most likely means the CLI changed units; failing
+	// loudly beats holding every day for a reason nobody sees.
 	for _, u := range []float64{w.FiveHour.Utilization, w.SevenDay.Utilization} {
-		if u < 0 || u != u {
-			return claudeUsage{}, fmt.Errorf("usage report has utilization %v", u)
+		if u < 0 || u > 1 {
+			return claudeUsage{}, fmt.Errorf("usage report has utilization %v, want a share from 0 to 1", u)
 		}
 	}
 	return claudeUsage{FiveHour: *w.FiveHour, SevenDay: *w.SevenDay}, nil

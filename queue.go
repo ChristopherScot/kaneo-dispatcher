@@ -50,7 +50,7 @@ func compareQueuedCards(a, b queuedCard) int {
 // Unacknowledged commands reserve their stage across dispatcher restarts and overlapping replicas.
 func (d *dispatcher) stageAvailable(cm *corev1.ConfigMap, id, stage string) error {
 	for key := range cm.Data {
-		if key == id || strings.HasPrefix(key, "move.") || strings.HasPrefix(key, "reverted.") {
+		if key == id || !isCommandRecord(key) {
 			continue
 		}
 		command, err := readCommand(cm, key)

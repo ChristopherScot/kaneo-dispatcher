@@ -240,18 +240,9 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 	if err != nil {
 		return cardResult{}, err
 	}
-	since := work.enteredAt
-	if since.IsZero() {
-		// No recorded move means the card was created straight into this
-		// column and never moved, so no webhook ever fired for it. Treat
-		// creation as the clock.
-		if c.CreatedAt == "" {
-			return cardResult{}, fmt.Errorf("no recorded move and no createdAt, so nothing dates it")
-		}
-		since, err = time.Parse(time.RFC3339Nano, c.CreatedAt)
-		if err != nil {
-			return cardResult{}, fmt.Errorf("createdAt %q: %w", c.CreatedAt, err)
-		}
+	since, err := work.clock(c)
+	if err != nil {
+		return cardResult{}, err
 	}
 	enteredAt := since
 	delay := time.Duration(0)
@@ -287,6 +278,26 @@ type workState struct {
 	startedAt time.Time
 }
 
+// clock is when the card entered its current column, the FIFO key every
+// queue sorts by. No recorded move means the card was created straight into
+// this column and never moved, so no webhook ever fired for it: creation is
+// the clock.
+func (w workState) clock(c card) (time.Time, error) {
+	if !w.enteredAt.IsZero() {
+		return w.enteredAt, nil
+	}
+	if c.CreatedAt == "" {
+		return time.Time{}, fmt.Errorf("no recorded move and no createdAt, so nothing dates it")
+	}
+	at, err := time.Parse(time.RFC3339Nano, c.CreatedAt)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("createdAt %q: %w", c.CreatedAt, err)
+	}
+	return at, nil
+}
+
+// taskWork reads a card's latest column visit and, for a stage, the latest
+// start of that stage within the visit. The zero stage reads the visit only.
 func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workState, error) {
 	var acts []struct {
 		Type      string `json:"type"`
@@ -300,7 +311,7 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 	marker := workStartedPrefix + path.Base(st.script)
 	for _, a := range acts {
 		moved := a.Type == "status_changed"
-		started := a.Type == "comment" && a.Content == marker
+		started := st.script != "" && a.Type == "comment" && a.Content == marker
 		if !moved && !started {
 			continue
 		}

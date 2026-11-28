@@ -52,6 +52,28 @@ func (d *dispatcher) commandStore(ctx context.Context) (*corev1.ConfigMap, error
 	return cm, err
 }
 
+// The command store holds three kinds of key besides bare task-id command
+// records. This is the one place that layout is written down.
+const (
+	movePrefix     = "move."     // a ticket move's one-shot intent
+	revertedPrefix = "reverted." // evidence that a merge was reverted
+	promotionKey   = "promote.last"
+)
+
+func moveKey(id string) string { return movePrefix + id }
+
+// isCommandRecord is true for keys holding a workerCommand.
+func isCommandRecord(key string) bool {
+	return !strings.HasPrefix(key, movePrefix) && !strings.HasPrefix(key, revertedPrefix) && key != promotionKey
+}
+
+// automationTouched is true once the dispatcher has issued a command for the
+// card or moved it. Archiving must keep these records for cards still in
+// Backlog; see the README.
+func automationTouched(cm *corev1.ConfigMap, id string) bool {
+	return cm.Data[id] != "" || cm.Data[moveKey(id)] != ""
+}
+
 func readCommand(cm *corev1.ConfigMap, id string) (*workerCommand, error) {
 	raw := cm.Data[id]
 	if raw == "" {
@@ -195,7 +217,7 @@ func (d *projectDispatcher) applyMove(ctx context.Context, move *ticketMove, dry
 		return false, err
 	}
 	var previous workflowMove
-	key := "move." + intent.Task
+	key := moveKey(intent.Task)
 	if raw := cm.Data[key]; raw != "" {
 		if err := json.Unmarshal([]byte(raw), &previous); err != nil {
 			return false, err
@@ -577,7 +599,7 @@ func (d *dispatcher) authorizeGitHub(ctx context.Context, cm *corev1.ConfigMap, 
 		if command.MergePR != pr.Number || command.MergeSHA != report.SHA {
 			return blocked("merge was not authorized by this command")
 		}
-		return d.saveCommandRecord(ctx, cm, "reverted."+report.Task, pr.Number, report.Task)
+		return d.saveCommandRecord(ctx, cm, revertedPrefix+report.Task, pr.Number, report.Task)
 	}
 	command.MergePR, command.MergeSHA = pr.Number, report.SHA
 	return d.saveCommandRecord(ctx, cm, report.Task, command)
@@ -600,7 +622,7 @@ func (d *dispatcher) recordRevert(ctx context.Context, cm *corev1.ConfigMap, rep
 	if revert.Number != report.RevertPR || revert.MergedAt == nil || revert.Base.Ref != original.Base.Ref || !strings.EqualFold(revert.Base.Repo.FullName, command.Repo) || !strings.HasPrefix(revert.Body, fmt.Sprintf("Reverts #%d.", original.Number)) {
 		return blocked("revert is not a merged correction of this PR")
 	}
-	return d.saveCommandRecord(ctx, cm, "reverted."+report.Task, original.Number, report.Task)
+	return d.saveCommandRecord(ctx, cm, revertedPrefix+report.Task, original.Number, report.Task)
 }
 
 // Retry metadata conflicts caused by other cards, never side effects. A change
