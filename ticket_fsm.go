@@ -8,6 +8,8 @@ import (
 	"github.com/looplab/fsm"
 )
 
+const dependencyPending = "yielding"
+
 var ticketColumns = []string{"backlog", "to-do", "in-progress", "in-review", "mergeable", "needs-human-review", "done"}
 
 // Workers report facts. Only this table chooses their resulting board column.
@@ -20,6 +22,10 @@ func newTicketFSM(initial string) *fsm.FSM {
 		{Name: "parent-completed", Src: []string{"in-progress"}, Dst: "done"},
 		{Name: "author-started", Src: []string{"to-do", "in-progress"}, Dst: "in-progress"},
 		{Name: "author-succeeded", Src: []string{"in-progress"}, Dst: "in-review"},
+		{Name: "dependency-invalid", Src: []string{"to-do"}, Dst: "needs-human-review"},
+		{Name: "author-dependency", Src: []string{"in-progress"}, Dst: "to-do"},
+		{Name: "test-dependency", Src: []string{"in-review"}, Dst: "to-do"},
+		{Name: "merge-dependency", Src: []string{"mergeable"}, Dst: "to-do"},
 		{Name: "author-failed", Src: []string{"in-progress"}, Dst: "backlog"},
 		{Name: "author-blocked", Src: []string{"in-progress"}, Dst: "needs-human-review"},
 		{Name: "test-started", Src: []string{"in-review"}, Dst: "in-review"},
@@ -60,6 +66,8 @@ func newObservationFSM(initial string) *fsm.FSM {
 
 func newCommandFSM(initial string) *fsm.FSM {
 	return fsm.NewFSM(initial, fsm.Events{
+		{Name: "yield", Src: []string{"running"}, Dst: dependencyPending},
+		{Name: "yield-applied", Src: []string{dependencyPending}, Dst: "finished"},
 		{Name: "launch-rejected", Src: []string{"issued"}, Dst: "finished"},
 		{Name: "start", Src: []string{"issued"}, Dst: "starting"},
 		{Name: "started", Src: []string{"starting"}, Dst: "running"},

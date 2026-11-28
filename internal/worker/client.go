@@ -102,10 +102,12 @@ func (r *runner) fetch(ctx context.Context) error {
 		return fmt.Errorf("unsupported execution contract")
 	}
 	var renderErr error
-	instructions := regexp.MustCompile(`\{\{([^{}]+)\}\}`).ReplaceAllStringFunc(p.Instructions, func(placeholder string) string {
+	instructions := regexp.MustCompile(`\{\{([^{}]+)\}\}`).ReplaceAllStringFunc(p.Instructions+"\n"+p.DependencyInstructions, func(placeholder string) string {
 		switch placeholder {
 		case "{{workspace}}":
 			return r.dir
+		case "{{dependency_file}}":
+			return filepath.Join(r.archive, "dependency.json")
 		case "{{verdict_file}}":
 			return filepath.Join(r.archive, "verdict.txt")
 		default:
@@ -117,9 +119,10 @@ func (r *runner) fetch(ctx context.Context) error {
 		return renderErr
 	}
 	taskData, err := json.MarshalIndent(struct {
-		Task     protocol.Task      `json:"task"`
-		Comments []protocol.Comment `json:"comments"`
-	}{p.Task, p.Comments}, "", "  ")
+		Task     protocol.Task          `json:"task"`
+		Comments []protocol.Comment     `json:"comments"`
+		Siblings []protocol.RelatedTask `json:"siblings,omitempty"`
+	}{p.Task, p.Comments, p.Siblings}, "", "  ")
 	if err != nil {
 		return err
 	}

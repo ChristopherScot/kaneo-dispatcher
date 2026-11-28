@@ -147,6 +147,14 @@ func (r *runner) claude(ctx context.Context) (string, error) {
 		if !result.quota() || i+1 == len(accounts) {
 			return text, err
 		}
+		// Preserve failed-attempt evidence without allowing it to become
+		// the next account's terminal result.
+		for _, name := range []string{"dependency.json", "verdict.txt"} {
+			from := filepath.Join(r.archive, name)
+			if err := os.Rename(from, filepath.Join(r.archive, account.name+"-"+name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("archive failed attempt result: %w", err)
+			}
+		}
 		r.log.Print("Claude account quota exhausted; retrying frozen prompt on personal account")
 	}
 	return "", fmt.Errorf("no Claude account attempted")

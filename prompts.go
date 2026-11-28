@@ -36,7 +36,7 @@ func digest(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatcher, id, repo, stage string) (*commandPrompt, error) {
+func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatcher, id, repo, stage, resumeDependency string) (*commandPrompt, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	payload := promptPayload{Version: 1, Repo: repo, Stage: stage, Branch: d.branchPrefix + id, Comments: []promptComment{}}
@@ -100,7 +100,7 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		payload.TimeoutSeconds, payload.Result = int((3 * time.Hour).Seconds()), "author-v1"
 		if payload.PR > 0 {
 			switch {
-			case payload.Reworks == 0:
+			case payload.Reworks == 0 || resumeDependency != "":
 				// An open PR can contain unfinished work. Only an author
 				// execution may report completion; PR existence cannot.
 				mode = "resume"
@@ -136,6 +136,18 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	default:
 		return nil, fmt.Errorf("unknown stage %q", stage)
 	}
+	if resumeDependency != "" && mode == "resume" {
+		depRepo, ok, err := d.repoForTask(ctx, resumeDependency)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, blocked("prerequisite repository changed")
+		}
+		if strings.EqualFold(depRepo, repo) {
+			payload.RequiredBase = payload.BaseSHA
+		}
+	}
 	payload.Mode = mode
 	instructions := "Do not invoke Claude for this command. Report the dispatcher-selected author outcome."
 	if mode != "blocked" {
@@ -143,7 +155,35 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		if err != nil {
 			return nil, err
 		}
+		dependency, err := promptTemplates.ReadFile("prompts/dependency.md")
+		if err != nil {
+			return nil, err
+		}
 		instructions = string(raw)
+		payload.DependencyInstructions = string(dependency)
+		parent, err := d.workflowMembership(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if parent != "" && parent != id {
+			_, state, err := loadWorkflow(ctx, d.stateMaps, parent)
+			if err != nil {
+				return nil, err
+			}
+			if state == nil {
+				return nil, errCardChanged
+			}
+			for _, sibling := range state.Order[state.Index:] {
+				if sibling == id {
+					continue
+				}
+				task, err := d.workflowTask(ctx, sibling)
+				if err != nil {
+					return nil, err
+				}
+				payload.Siblings = append(payload.Siblings, protocol.RelatedTask{ID: sibling, Number: task.Number, Title: task.Title})
+			}
+		}
 	}
 	if mode == "review" {
 		if d.review.name == "" || d.review.panel == "" {
@@ -154,7 +194,10 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		}
 		instructions = strings.Replace(instructions, reviewPanelMarker, d.review.panel, 1)
 	}
-	templateHash := digest(instructions)
+	if payload.RequiredBase != "" {
+		instructions += "\nThe prerequisite has merged into this repository. Merge the frozen default-branch commit " + payload.RequiredBase + " into the existing task branch, resolve any conflicts, and run the ticket checks on that result. Preserve the existing PR."
+	}
+	templateHash := digest(instructions + payload.DependencyInstructions)
 	// Only shared and reviewer assignment templates are substituted. The worker
 	// appends ticket/comment text as JSON data, without template processing.
 	payload.Instructions = strings.NewReplacer(

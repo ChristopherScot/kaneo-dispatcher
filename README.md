@@ -292,6 +292,16 @@ carrying the two utilizations. `?dry` wakes the pods and reads usage but
 neither claims the day nor moves anything; its `promoted` line, marked
 `dry_run=true`, names the card it would have chosen.
 
+## Worker-discovered dependencies
+
+An author, tester or reviewer can report an existing same-project prerequisite from its frozen command. The worker records its task ID and reason in a command-local JSON file. The author publishes any unfinished changes on the original branch before reporting. A failed checkpoint sends the ticket to Needs Human Review.
+
+The dispatcher acknowledges the saved report and waits for the worker to release its pod lock. It then records a Kaneo **blocks** relation, comments on the yielding ticket and returns it to To Do. In a sequential workflow it moves only the prerequisite and its unfinished prerequisite siblings ahead of the parked ticket. An external prerequisite follows its own project's queue. An ordinary human hold or manual task still needs operator action.
+
+The parked ticket can resume when the prerequisite is Done and its default-branch merge has been verified. The author continues on the existing branch and PR, incorporates a same-repository prerequisite into the branch, and preserves the rework budget. An impossible dependency, including an orchestration parent or a dependency cycle, sends the reporting ticket to Needs Human Review with the reason. A human moving the source to a different visit can supersede an outstanding handoff.
+
+The command receipt in `kaneo-commands` survives dispatcher restarts. A `yielding` command reserves the source ticket while the rest of the queue continues. The parent plan in `kaneo-workflows` records which To Do visits it parked. The usual one-shot move recovery applies when Kaneo's PUT outcome is uncertain.
+
 ## Dispatcher-owned prompts
 
 The dispatcher embeds the Markdown files in `prompts/` and freezes one selected
@@ -308,8 +318,8 @@ exact UTF-8 bytes are hashed with SHA-256; neither side reserializes it to verif
 the digest. Template content has a separate digest. Protocol marker 3 prevents
 new commands from reaching workers that still choose local templates.
 
-The worker verifies identity, version, digest and result format, then renders only
-`{{workspace}}` and `{{verdict_file}}`. Ticket/comment text is appended as data;
+The worker verifies identity, version, digest and result format, then renders
+`{{workspace}}`, `{{verdict_file}}` and the optional `{{dependency_file}}`. Ticket/comment text is appended as data;
 it is never substituted against environment variables. The worker archives the
 response, exact payload, final prompt and provenance hashes under
 `$STATE_DIR/commands/<command-id>/` before starting. Reusing that directory is

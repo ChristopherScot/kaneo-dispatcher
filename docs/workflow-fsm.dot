@@ -1,8 +1,10 @@
 digraph fsm {
     "awaiting-child" -> "ready-child" [ label = "child-merged" ];
+    "awaiting-child" -> "ready-child" [ label = "child-yielded" ];
     "awaiting-child" -> "children-complete" [ label = "last-child-merged" ];
     "ready-child" -> "awaiting-child" [ label = "child-activated" ];
     "ready-child" -> "ready-child" [ label = "child-merged" ];
+    "ready-child" -> "ready-child" [ label = "child-yielded" ];
     "ready-child" -> "children-complete" [ label = "last-child-merged" ];
 
     "awaiting-child";

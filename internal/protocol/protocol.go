@@ -1,7 +1,11 @@
 // Package protocol defines the dispatcher/worker wire contract.
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+)
 
 const Version = 1
 
@@ -27,36 +31,52 @@ type Comment struct {
 }
 
 type Payload struct {
-	Version        int       `json:"version"`
-	Task           Task      `json:"task"`
-	Repo           string    `json:"repo"`
-	Stage          string    `json:"stage"`
-	Mode           string    `json:"mode"`
-	Branch         string    `json:"branch"`
-	Base           string    `json:"base"`
-	BaseSHA        string    `json:"baseSHA"`
-	BranchSHA      string    `json:"branchSHA"`
-	PR             int       `json:"pr"`
-	HeadSHA        string    `json:"headSHA"`
-	Reworks        int       `json:"reworks"`
-	TimeoutSeconds int       `json:"timeoutSeconds"`
-	Result         string    `json:"result"`
-	Instructions   string    `json:"instructions"`
-	Comments       []Comment `json:"comments"`
+	RequiredBase           string        `json:"requiredBase,omitempty"`
+	DependencyInstructions string        `json:"dependencyInstructions,omitempty"`
+	Siblings               []RelatedTask `json:"siblings,omitempty"`
+	Version                int           `json:"version"`
+	Task                   Task          `json:"task"`
+	Repo                   string        `json:"repo"`
+	Stage                  string        `json:"stage"`
+	Mode                   string        `json:"mode"`
+	Branch                 string        `json:"branch"`
+	Base                   string        `json:"base"`
+	BaseSHA                string        `json:"baseSHA"`
+	BranchSHA              string        `json:"branchSHA"`
+	PR                     int           `json:"pr"`
+	HeadSHA                string        `json:"headSHA"`
+	Reworks                int           `json:"reworks"`
+	TimeoutSeconds         int           `json:"timeoutSeconds"`
+	Result                 string        `json:"result"`
+	Instructions           string        `json:"instructions"`
+	Comments               []Comment     `json:"comments"`
+}
+
+// Dependency names an existing Kaneo task in the command's project.
+type Dependency struct {
+	Task   string `json:"task"`
+	Reason string `json:"reason"`
+}
+
+type RelatedTask struct {
+	ID     string `json:"id"`
+	Number int    `json:"number"`
+	Title  string `json:"title"`
 }
 
 type Report struct {
-	NoteKind     string `json:"noteKind,omitempty"`
-	PromptDigest string `json:"promptDigest,omitempty"`
-	Message      string `json:"message,omitempty"`
-	URL          string `json:"url,omitempty"`
-	Title        string `json:"title,omitempty"`
-	PR           int    `json:"pr,omitempty"`
-	SHA          string `json:"sha,omitempty"`
-	Task         string `json:"task"`
-	Command      string `json:"command"`
-	Event        string `json:"event"`
-	RevertPR     int    `json:"revertPR,omitempty"`
+	Dependency   *Dependency `json:"dependency,omitempty"`
+	NoteKind     string      `json:"noteKind,omitempty"`
+	PromptDigest string      `json:"promptDigest,omitempty"`
+	Message      string      `json:"message,omitempty"`
+	URL          string      `json:"url,omitempty"`
+	Title        string      `json:"title,omitempty"`
+	PR           int         `json:"pr,omitempty"`
+	SHA          string      `json:"sha,omitempty"`
+	Task         string      `json:"task"`
+	Command      string      `json:"command"`
+	Event        string      `json:"event"`
+	RevertPR     int         `json:"revertPR,omitempty"`
 }
 
 type Request struct {
@@ -78,4 +98,10 @@ type Ack struct {
 	Command  string `json:"command"`
 	Event    string `json:"event"`
 	Accepted bool   `json:"accepted"`
+}
+
+var taskID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+func (d Dependency) Valid() bool {
+	return taskID.MatchString(d.Task) && strings.TrimSpace(d.Reason) != "" && len(d.Reason) <= 2048
 }

@@ -29,6 +29,11 @@ func (r *runner) author(ctx context.Context) error {
 	if preserveErr != nil {
 		return errors.Join(runErr, preserveErr, r.block(ctx, "Could not publish unfinished author work; the local checkout was retained: "+r.redact(preserveErr.Error())))
 	}
+	if runErr == nil {
+		if handled, err := r.reportDependency(ctx); handled {
+			return err
+		}
+	}
 	if checkpoint || runErr != nil {
 		// The dispatcher selects its resume prompt from the pushed branch; the
 		// README tells the reader how to trigger that.
@@ -45,6 +50,11 @@ func (r *runner) author(ctx context.Context) error {
 			reason += "\n" + r.redact(runErr.Error())
 		}
 		return errors.Join(runErr, r.block(ctx, reason))
+	}
+	if r.payload.RequiredBase != "" {
+		if _, err := r.git(ctx, "merge-base", "--is-ancestor", r.payload.RequiredBase, "HEAD"); err != nil {
+			return errors.Join(err, r.block(ctx, "The preserved task branch does not contain the merged prerequisite's default-branch revision."))
+		}
 	}
 	pr, err := r.authoredPR(ctx)
 	if err != nil {
@@ -184,6 +194,11 @@ func (r *runner) test(ctx context.Context) (resultErr error) {
 		}
 		resultErr = errors.Join(resultErr, err)
 	}()
+	if runErr == nil {
+		if handled, err := r.reportDependency(ctx); handled {
+			return err
+		}
+	}
 	verdict, verdictErr := readTestVerdict(filepath.Join(r.archive, "verdict.txt"))
 	if verdictErr != nil || runErr != nil {
 		verdict = "BLOCKED"

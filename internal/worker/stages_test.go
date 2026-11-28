@@ -332,3 +332,18 @@ func TestOnlyFinalExactReviewVerdictAuthorizesMerge(t *testing.T) {
 		}
 	}
 }
+
+func TestTesterYieldsWithoutFailingThePR(t *testing.T) {
+	r, reports := stageFixture(t, "test", `printf '%s' '{"task":"x","reason":"requires migration in x"}' > "$STAGE_ARCHIVE/dependency.json"
+printf '%s' '{"type":"result","is_error":false,"result":"dependency found"}'`, nil)
+	r.payload.DependencyInstructions = "enabled"
+	stageTool(t, r, "git", `if [ "$1" = rev-parse ]; then printf head; fi`)
+	stageTool(t, r, "gh", `exit 2`)
+	if err := r.test(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := reports()
+	if len(got) != 1 || got[0].Event != "test-dependency" || got[0].Dependency == nil || got[0].Dependency.Task != "x" {
+		t.Fatalf("wrong terminal report: %+v", got)
+	}
+}

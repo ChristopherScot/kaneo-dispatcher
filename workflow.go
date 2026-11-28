@@ -26,11 +26,15 @@ const manualLabel = "workflow:manual"
 // A crash or timeout after that claim must be observed or recovered manually;
 // replaying an uncertain PUT could overwrite a worker's newer status.
 type workflow struct {
-	Order        []string      `json:"order"`
-	Index        int           `json:"index"`
-	Phase        workflowPhase `json:"phase"`
-	BacklogSince time.Time     `json:"backlogSince"`
-	Pending      *workflowMove `json:"pending,omitempty"`
+	// Canonical records the board's stable topological order when an explicit
+	// dependency handoff has prioritized a different, equally valid order.
+	Canonical    []string               `json:"canonical,omitempty"`
+	Parked       map[string]parkedChild `json:"parked,omitempty"`
+	Order        []string               `json:"order"`
+	Index        int                    `json:"index"`
+	Phase        workflowPhase          `json:"phase"`
+	BacklogSince time.Time              `json:"backlogSince"`
+	Pending      *workflowMove          `json:"pending,omitempty"`
 }
 
 type workflowMove struct {
@@ -69,6 +73,7 @@ type workflowTask struct {
 	Project string `json:"projectId"`
 	Status  string `json:"status"`
 	Number  int    `json:"number"`
+	Title   string `json:"title"`
 }
 
 // workflowRead shares task and relation reads within one validation pass. It is
@@ -77,9 +82,11 @@ type workflowTask struct {
 // A pass is sequential; these maps are never shared between requests.
 type workflowRead struct {
 	*projectDispatcher
-	tasks      map[string]workflowTask
-	links      map[string][]taskRelation
-	generation uint64
+	tasks           map[string]workflowTask
+	links           map[string][]taskRelation
+	generation      uint64
+	applyingHandoff string
+	obligations     map[string]taskRelation
 }
 
 func (d *projectDispatcher) readWorkflow() *workflowRead {
@@ -181,6 +188,9 @@ func (d *workflowRead) completedWork(ctx context.Context, id string) (bool, erro
 	if err != nil || task.Status != "done" {
 		return false, err
 	}
+	if err := d.requireYieldedDependency(ctx, id); err != nil {
+		return false, err
+	}
 	pr, err := d.mergedWork(ctx, id)
 	if err != nil || pr == nil {
 		return false, err
@@ -234,19 +244,24 @@ func (d *dispatcher) mergedWork(ctx context.Context, id string) (*pullRequest, e
 // through external tasks; neither can overlook an indirect sibling dependency.
 func (d *workflowRead) prerequisites(ctx context.Context, id string) ([]string, error) {
 	visiting, visited := map[string]bool{}, map[string]bool{}
+	var path []string
 	var dependencies []string
 	var visit func(string) error
 	visit = func(task string) error {
 		if visiting[task] {
-			return blocked("dependency cycle at %s", task)
+			return &dependencyCycle{append(slices.Clone(path[slices.Index(path, task):]), task)}
 		}
 		if visited[task] {
 			return nil
 		}
 		visiting[task] = true
+		path = append(path, task)
 		rels, err := d.relations(ctx, task)
 		if err != nil {
 			return err
+		}
+		if edge, ok := d.obligations[task]; ok && !slices.Contains(rels, edge) {
+			rels = append(slices.Clone(rels), edge)
 		}
 		for _, r := range rels {
 			if r.Type == "blocks" && r.Target == task {
@@ -256,6 +271,7 @@ func (d *workflowRead) prerequisites(ctx context.Context, id string) ([]string, 
 			}
 		}
 		visiting[task] = false
+		path = path[:len(path)-1]
 		visited[task] = true
 		if task != id {
 			dependencies = append(dependencies, task)
@@ -488,7 +504,11 @@ func (d *workflowRead) workflowParentTask(ctx context.Context, id string) (workf
 }
 
 func (d *workflowRead) checkWorkflowPlan(ctx context.Context, state *workflow, order []string) error {
-	if !slices.Equal(state.Order, order) {
+	canonical := state.Order
+	if state.Canonical != nil {
+		canonical = state.Canonical
+	}
+	if !slices.Equal(canonical, order) {
 		return blocked("subtask plan changed; restore its relations before resuming")
 	}
 	for i, sibling := range state.Order {
@@ -507,6 +527,19 @@ func (d *workflowRead) checkWorkflowPlan(ctx context.Context, state *workflow, o
 			task, err := d.workflowTask(ctx, sibling)
 			if err != nil {
 				return err
+			}
+			if parked, ok := state.Parked[sibling]; ok {
+				if task.Status != authorColumn {
+					return blocked("parked child %s changed columns", sibling)
+				}
+				work, err := d.cardHistory(ctx, sibling)
+				if err != nil {
+					return err
+				}
+				if !work.enteredAt.Equal(parked.Visit) {
+					return blocked("parked child %s changed visits", sibling)
+				}
+				continue
 			}
 			if task.Status != "backlog" {
 				return blocked("later child %s must stay in Backlog", sibling)
@@ -537,6 +570,7 @@ func nextWorkflow(ctx context.Context, state workflow, seen workflowObservation)
 	}
 	// Done means both the board status and qualifying merge were observed.
 	if seen.ChildDone && state.Phase != childrenComplete {
+		delete(state.Parked, state.Order[state.Index])
 		state.Index++
 		state.BacklogSince = seen.NextChildVisit
 		event := advanceChildEvent
@@ -620,6 +654,7 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 		if err := read.checkWorkflowPlan(ctx, state, order); err != nil {
 			return result, err
 		}
+		order = state.Order
 		seen := workflowObservation{ParentID: id, ParentStatus: parent.Status}
 		work, err := d.taskWork(ctx, id, d.flow.routes()[authorColumn])
 		if err != nil {
@@ -755,6 +790,9 @@ func (read *workflowRead) gate(ctx context.Context, id string) error {
 	}
 	if manual {
 		return blocked("%s requires manual work/approval (%s)", id, manualLabel)
+	}
+	if err := read.requireYieldedDependency(ctx, id); err != nil {
+		return err
 	}
 	if err := read.dependenciesReady(ctx, id); err != nil {
 		return err
