@@ -215,6 +215,8 @@ func (r *runner) test(ctx context.Context) (resultErr error) {
 			return r.outcome(ctx, "succeeded")
 		case "failure":
 			return r.rework(ctx, "CI failed on "+r.payload.HeadSHA+"; see the pull request checks.")
+		case "unknown":
+			return r.block(ctx, "Integration testing passed, but CI could not be confirmed for "+r.payload.HeadSHA+". No successful independent check was observed, or the check results were incomplete. Ensure a CI workflow runs for this change (including documentation-only changes), then return the card to In Review. Retesting the same change cannot repair missing CI.")
 		default:
 			return fmt.Errorf("test passed but CI is %s; command held", state)
 		}
