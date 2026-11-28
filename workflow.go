@@ -392,6 +392,33 @@ func loadStateMap(ctx context.Context, maps typedcorev1.ConfigMapInterface, name
 	return cm, err
 }
 
+// stateWrite is one key's new value in a runtime ConfigMap.
+type stateWrite struct {
+	key   string
+	value any
+}
+
+// updateStateMap applies one key change, decided from a fresh read of the
+// named map, retrying the read and the decision when another writer got
+// there first. An error from decide ends the update with nothing written.
+func updateStateMap(ctx context.Context, maps typedcorev1.ConfigMapInterface, name string, decide func(*corev1.ConfigMap) (stateWrite, error)) error {
+	for range 5 {
+		cm, err := loadStateMap(ctx, maps, name)
+		if err != nil {
+			return err
+		}
+		write, err := decide(cm)
+		if err != nil {
+			return err
+		}
+		err = saveState(ctx, maps, cm, write.key, write.value)
+		if !apierrors.IsConflict(err) && !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+	}
+	return fmt.Errorf("%s remained busy", name)
+}
+
 func saveState(ctx context.Context, maps typedcorev1.ConfigMapInterface, cm *corev1.ConfigMap, parent string, state any) error {
 	raw, err := json.Marshal(state)
 	if err != nil {

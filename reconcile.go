@@ -260,8 +260,7 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 	// The stage owns resume/rework policy. A PR or integration status may
 	// exist even though its corresponding board transition never happened.
 	line := fmt.Sprintf("%s (%s, %dh)", c.name(), column, int(age.Hours()))
-	c.queueVisit = &work.enteredAt
-	*queue = append(*queue, queuedCard{scope: d, card: c, column: column, stage: st, repo: repo, enteredAt: enteredAt, priority: priorityRank(c.Priority), detail: line})
+	*queue = append(*queue, d.queueEntry(c, column, st, repo, work, enteredAt, line))
 	return cardResult{}, nil
 }
 
@@ -272,6 +271,17 @@ const workStartedPrefix = "Work started: "
 type workState struct {
 	enteredAt time.Time
 	startedAt time.Time
+	// pastToDo is true once the card has ever moved into a column beyond
+	// To Do, which only work or a human's deliberate drag puts it in. Read
+	// from Kaneo's own history, so nothing the dispatcher stores or prunes
+	// can change it. A move whose destination Kaneo did not record counts.
+	pastToDo bool
+}
+
+// cardHistory is the card's latest column visit and whether it has ever
+// moved past To Do, without any stage's start.
+func (d *dispatcher) cardHistory(ctx context.Context, id string) (workState, error) {
+	return d.taskWork(ctx, id, stage{})
 }
 
 // clock is when the card entered its current column, the FIFO key every
@@ -293,12 +303,15 @@ func (w workState) clock(c card) (time.Time, error) {
 }
 
 // taskWork reads a card's latest column visit and, for a stage, the latest
-// start of that stage within the visit. The zero stage reads the visit only.
+// start of that stage within the visit. cardHistory is the stage-free read.
 func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workState, error) {
 	var acts []struct {
 		Type      string `json:"type"`
 		CreatedAt string `json:"createdAt"`
 		Content   string `json:"content"`
+		EventData *struct {
+			NewStatus string `json:"newStatus"`
+		} `json:"eventData"`
 	}
 	var work workState
 	if err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts); err != nil {
@@ -317,6 +330,9 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 		}
 		if moved && at.After(work.enteredAt) {
 			work.enteredAt = at
+		}
+		if moved && (a.EventData == nil || (a.EventData.NewStatus != backlogColumn && a.EventData.NewStatus != authorColumn)) {
+			work.pastToDo = true
 		}
 		if started && at.After(work.startedAt) {
 			work.startedAt = at
@@ -420,7 +436,7 @@ func (d *projectDispatcher) completeMergedTask(ctx context.Context, id, column s
 	if done != 1 {
 		return false, fmt.Errorf("project must have exactly one Done column")
 	}
-	work, err := d.taskWork(ctx, id, stage{})
+	work, err := d.cardHistory(ctx, id)
 	if err != nil {
 		return false, err
 	}

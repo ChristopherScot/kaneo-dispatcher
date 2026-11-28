@@ -60,12 +60,6 @@ func isCommandRecord(key string) bool {
 	return !strings.HasPrefix(key, movePrefix) && !strings.HasPrefix(key, revertedPrefix)
 }
 
-// automationTouched is true once the dispatcher has issued a command for the
-// card or moved it. Archiving removes these records; see the README.
-func automationTouched(cm *corev1.ConfigMap, id string) bool {
-	return cm.Data[id] != "" || cm.Data[moveKey(id)] != ""
-}
-
 func readCommand(cm *corev1.ConfigMap, id string) (*workerCommand, error) {
 	raw := cm.Data[id]
 	if raw == "" {
@@ -186,7 +180,7 @@ func (d *projectDispatcher) prepareMove(ctx context.Context, id, column, event s
 	if task["id"] != id || task["projectId"] != d.project || task["status"] != column {
 		return nil, errCardChanged
 	}
-	work, err := d.taskWork(ctx, id, stage{})
+	work, err := d.cardHistory(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -345,7 +339,7 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	if err != nil {
 		return err
 	}
-	work, err := d.taskWork(ctx, report.Task, stage{})
+	work, err := d.cardHistory(ctx, report.Task)
 	if err != nil {
 		return err
 	}
@@ -471,7 +465,7 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	if err != nil {
 		return err
 	}
-	work, err = d.taskWork(ctx, report.Task, stage{})
+	work, err = d.cardHistory(ctx, report.Task)
 	if err != nil {
 		return err
 	}

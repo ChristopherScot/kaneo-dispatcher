@@ -12,7 +12,7 @@ func (f *fixture) enqueue(id, column, priority string, entered time.Time) {
 	f.t.Helper()
 	f.kaneo.tasks[id] = map[string]any{"id": id, "projectId": "proj", "status": column, "priority": priority, "createdAt": ago(24 * time.Hour)}
 	f.kaneo.labels[id] = []string{"repo:testrepo"}
-	f.kaneo.activity[id] = []map[string]string{{"type": "status_changed", "createdAt": entered.Format(time.RFC3339Nano)}}
+	f.kaneo.activity[id] = []map[string]string{{"type": "status_changed", "createdAt": entered.Format(time.RFC3339Nano), "newStatus": column}}
 	if column == "in-review" || column == "mergeable" {
 		pr := openPR("abc")[0]
 		pr["head"].(map[string]any)["ref"] = "fix/" + id

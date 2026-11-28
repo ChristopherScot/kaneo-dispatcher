@@ -1,6 +1,6 @@
 package main
 
-// The facts daily promotion keeps for itself.
+// The one fact daily promotion keeps for itself: which day it last claimed.
 
 import (
 	"context"
@@ -9,91 +9,61 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
-// promotionMap holds the last claimed promotion day and every card daily
-// promotion has promoted. It belongs to promotion alone: nothing else writes
-// it, and no other path waits on it. It is not keys in the command store for
-// two reasons: every dispatcher version reads that store as commands, so older
-// replicas during a rollout or after a rollback must never meet these keys;
-// and that store is archived for space, while these marks must outlive that.
-// One mark per promoted card - at most one a day - keeps it small.
+// promotionMap holds the last claimed promotion day. It belongs to promotion
+// alone: nothing else writes it, and no other path waits on it. It is not a
+// key in the command store because every dispatcher version reads that store
+// as commands, so older replicas during a rollout or after a rollback must
+// never meet it. Whether a card was worked before is not stored here or
+// anywhere in the dispatcher: the card's own Kaneo history says so.
 const promotionMap = "kaneo-promotion"
 
-const (
-	lastPromotionKey = "last"
-	attemptedPrefix  = "attempted."
-)
+const lastPromotionKey = "last"
 
 var errAlreadyPromoted = errors.New("already promoted today")
 
-func (d *dispatcher) promotionStore(ctx context.Context) (*corev1.ConfigMap, error) {
-	return loadStateMap(ctx, d.maps, promotionMap)
+// promotionClaim is the day a pass claimed and the card it chose, so the map
+// shows what the day was spent on even when the move itself failed.
+type promotionClaim struct {
+	Day  string `json:"day"`
+	Card string `json:"card"`
 }
 
-// lastPromotion is the day of the last claimed promotion, or "".
-func lastPromotion(cm *corev1.ConfigMap) (string, error) {
+// lastPromotion is the last claim, or the zero claim if none was made.
+func (d *dispatcher) lastPromotion(ctx context.Context) (promotionClaim, error) {
+	cm, err := loadStateMap(ctx, d.maps, promotionMap)
+	if err != nil {
+		return promotionClaim{}, err
+	}
+	return readClaim(cm)
+}
+
+func readClaim(cm *corev1.ConfigMap) (promotionClaim, error) {
+	var claim promotionClaim
 	raw := cm.Data[lastPromotionKey]
 	if raw == "" {
-		return "", nil
+		return claim, nil
 	}
-	var day string
-	if err := json.Unmarshal([]byte(raw), &day); err != nil {
-		return "", fmt.Errorf("%s/%s: %w", promotionMap, lastPromotionKey, err)
+	if err := json.Unmarshal([]byte(raw), &claim); err != nil {
+		return promotionClaim{}, fmt.Errorf("%s/%s: %w", promotionMap, lastPromotionKey, err)
 	}
-	return day, nil
+	return claim, nil
 }
 
-// attempted is true once daily promotion has promoted the card.
-func attempted(cm *corev1.ConfigMap, id string) bool {
-	return cm.Data[attemptedPrefix+id] != ""
-}
-
-// markAttempted records that daily promotion promoted the card. Idempotent:
-// a card already marked is left alone.
-func (d *dispatcher) markAttempted(ctx context.Context, id string) error {
-	return d.updatePromotions(ctx, func(cm *corev1.ConfigMap) (string, any, error) {
-		if attempted(cm, id) {
-			return "", nil, nil
-		}
-		return attemptedPrefix + id, d.clockNow().UTC(), nil
-	})
-}
-
-// claimPromotion records day as promoted, unless it already is. The write is
+// claimPromotion records day as spent on card, unless the day is already
+// claimed, in which case it returns errAlreadyPromoted. The write is
 // conditional on the map's resourceVersion, so of two replicas claiming the
 // same day, the second re-reads, finds the claim and gets errAlreadyPromoted.
-func (d *dispatcher) claimPromotion(ctx context.Context, day string) error {
-	return d.updatePromotions(ctx, func(cm *corev1.ConfigMap) (string, any, error) {
-		last, err := lastPromotion(cm)
+func (d *dispatcher) claimPromotion(ctx context.Context, day, card string) error {
+	return updateStateMap(ctx, d.maps, promotionMap, func(cm *corev1.ConfigMap) (stateWrite, error) {
+		last, err := readClaim(cm)
 		if err != nil {
-			return "", nil, err
+			return stateWrite{}, err
 		}
-		if last == day {
-			return "", nil, errAlreadyPromoted
+		if last.Day == day {
+			return stateWrite{}, errAlreadyPromoted
 		}
-		return lastPromotionKey, day, nil
+		return stateWrite{lastPromotionKey, promotionClaim{Day: day, Card: card}}, nil
 	})
-}
-
-// updatePromotions applies one key change decided from a fresh read,
-// retrying the read and decision on a write conflict. decide returns an empty
-// key when there is nothing to write.
-func (d *dispatcher) updatePromotions(ctx context.Context, decide func(*corev1.ConfigMap) (key string, value any, err error)) error {
-	for attempt := 0; attempt < 5; attempt++ {
-		cm, err := d.promotionStore(ctx)
-		if err != nil {
-			return err
-		}
-		key, value, err := decide(cm)
-		if err != nil || key == "" {
-			return err
-		}
-		err = saveState(ctx, d.maps, cm, key, value)
-		if !apierrors.IsConflict(err) && !apierrors.IsAlreadyExists(err) {
-			return err
-		}
-	}
-	return fmt.Errorf("%s remained busy", promotionMap)
 }

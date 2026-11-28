@@ -104,7 +104,7 @@ type limitedWriter struct {
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
 	if len(p) > l.n {
-		return 0, errors.New("usage probe output over limit")
+		return 0, errors.New("output over limit")
 	}
 	l.n -= len(p)
 	return l.w.Write(p)

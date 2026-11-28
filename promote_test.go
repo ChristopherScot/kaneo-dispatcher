@@ -31,11 +31,13 @@ func (f *fixture) setUsage(fiveHour, sevenDay float64) {
 	}
 }
 
+// promote runs a pass that must end in a promotion or a hold; any other
+// error fails the test.
 func (f *fixture) promote(dry bool) promotion {
 	f.t.Helper()
 	p, err := f.d.promote(f.t.Context(), dry)
-	if err != nil {
-		f.t.Fatalf("promote(dry=%v) error = %v", dry, err)
+	if err != nil && !errors.Is(err, errHeld) {
+		f.t.Fatalf("promote(dry=%v) error = %v, want a promotion or a hold", dry, err)
 	}
 	return p
 }
@@ -193,7 +195,7 @@ func TestPromoteClaimsEachDayOnceAcrossReplicas(t *testing.T) {
 	today := f.d.today()
 	results := make(chan error, 2)
 	for range 2 {
-		go func() { results <- f.d.claimPromotion(t.Context(), today) }()
+		go func() { results <- f.d.claimPromotion(t.Context(), today, "c") }()
 	}
 	var won, lost int
 	for range 2 {
@@ -240,27 +242,48 @@ func TestPromoteClaimsTheDayItMovesIn(t *testing.T) {
 	f.wantColumns(map[string]string{"first": "done", "second": backlogColumn})
 }
 
-func TestPromoteNeverRepromotesItsOwnCardEvenAfterArchiving(t *testing.T) {
+// worked appends a card's history of being worked and failed back: To Do,
+// In Progress, then Backlog.
+func (f *fixture) worked(id string) {
+	f.t.Helper()
+	at := time.Now().Add(-30 * time.Minute)
+	for _, column := range []string{authorColumn, strandedColumn, backlogColumn} {
+		at = at.Add(time.Minute)
+		f.kaneo.activity[id] = append(f.kaneo.activity[id], map[string]string{"type": "status_changed", "createdAt": at.Format(time.RFC3339Nano), "newStatus": column})
+	}
+}
+
+func TestPromoteSkipsCardsThatWereWorkedEvenWithNoDispatcherRecords(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("failed", backlogColumn, "urgent", time.Now().Add(-time.Hour))
+	f.worked("failed") // no command or move record: archived, or from before promotion
+	f.enqueue("fresh", backlogColumn, "low", time.Now())
+	f.promote(false)
+	f.wantColumns(map[string]string{"failed": backlogColumn, "fresh": authorColumn})
+}
+
+func TestPromoteSkipsACardWhoseMoveHasNoRecordedDestination(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("unknown", backlogColumn, "urgent", time.Now().Add(-time.Hour))
+	// Kaneo history from before move destinations were recorded.
+	f.kaneo.activity["unknown"] = append(f.kaneo.activity["unknown"], map[string]string{"type": "status_changed", "createdAt": ago(time.Minute)})
+	f.enqueue("fresh", backlogColumn, "low", time.Now())
+	f.promote(false)
+	f.wantColumns(map[string]string{"unknown": backlogColumn, "fresh": authorColumn})
+}
+
+func TestPromoteRetriesACardSentBackBeforeWorkStarted(t *testing.T) {
 	f := promotable(t)
 	now := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
 	f.d.now = func() time.Time { return now }
-	f.enqueue("first", backlogColumn, "urgent", time.Now().Add(-time.Hour))
+	f.enqueue("c", backlogColumn, "urgent", time.Now().Add(-time.Hour))
 	f.promote(false)
-	// The author fails it back to Backlog, and an operator archives the
-	// command store, dropping its move record.
-	f.kaneo.tasks["first"]["status"] = backlogColumn
-	cm, err := f.d.commandStore(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cm.Data = map[string]string{}
-	if _, err := f.d.maps.Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	f.enqueue("fresh", backlogColumn, "low", time.Now())
+	// A human pulls it back before the author picks it up.
+	f.kaneo.tasks["c"]["status"] = backlogColumn
+	f.kaneo.activity["c"] = append(f.kaneo.activity["c"], map[string]string{"type": "status_changed", "createdAt": time.Now().Add(time.Second).Format(time.RFC3339Nano), "newStatus": backlogColumn})
 	now = now.Add(24 * time.Hour)
 	f.promote(false)
-	f.wantColumns(map[string]string{"first": backlogColumn, "fresh": authorColumn})
+	f.wantColumns(map[string]string{"c": authorColumn})
 }
 
 func TestBacklogMovesLeaveThePromotionStoreAlone(t *testing.T) {
@@ -277,7 +300,7 @@ func TestBacklogMovesLeaveThePromotionStoreAlone(t *testing.T) {
 	if _, err := scope.moveTicket(t.Context(), "failed", "in-progress", "author-failed", work.enteredAt, false); err != nil {
 		t.Fatalf("moveTicket(author-failed) error = %v", err)
 	}
-	promotions, err := f.d.promotionStore(t.Context())
+	promotions, err := loadStateMap(t.Context(), f.d.maps, promotionMap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,12 +318,8 @@ func TestPromoteHoldsWhenTheChosenCardMovesDuringTheProbe(t *testing.T) {
 		f.kaneo.tasks["c"]["status"] = "done" // closed by hand meanwhile
 		return claudeUsage{FiveHour: usageWindow{Utilization: 0.1}, SevenDay: usageWindow{Utilization: 0.1}}, nil
 	}
-	p, err := f.d.promote(t.Context(), false)
-	if err != nil {
-		t.Fatalf("promote() error = %v, want a hold", err)
-	}
-	if p.promoted != "" {
-		t.Errorf("promote() promoted %q, want a hold", p.promoted)
+	if _, err := f.d.promote(t.Context(), false); !errors.Is(err, errHeld) {
+		t.Errorf("promote() error = %v, want a hold", err)
 	}
 	f.wantColumns(map[string]string{"c": "done"})
 }
@@ -322,17 +341,17 @@ func (r *racingMaps) Update(ctx context.Context, cm *corev1.ConfigMap, opts meta
 
 func TestClaimPromotionRereadsAfterAConflictingClaim(t *testing.T) {
 	f := promotable(t)
-	if err := f.d.markAttempted(t.Context(), "earlier"); err != nil { // the map exists, so claims update it
+	if err := f.d.claimPromotion(t.Context(), "2026-01-01", "earlier"); err != nil { // the map exists, so claims update it
 		t.Fatal(err)
 	}
 	today := f.d.today()
 	other := &dispatcher{maps: f.d.maps, now: f.d.now}
 	f.d.maps = &racingMaps{ConfigMapInterface: f.d.maps, other: func() {
-		if err := other.claimPromotion(t.Context(), today); err != nil {
+		if err := other.claimPromotion(t.Context(), today, "theirs"); err != nil {
 			t.Errorf("other replica's claimPromotion(%s) error = %v", today, err)
 		}
 	}}
-	if err := f.d.claimPromotion(t.Context(), today); !errors.Is(err, errAlreadyPromoted) {
+	if err := f.d.claimPromotion(t.Context(), today, "ours"); !errors.Is(err, errAlreadyPromoted) {
 		t.Errorf("claimPromotion(%s) after a conflicting claim error = %v, want errAlreadyPromoted", today, err)
 	}
 }
@@ -387,9 +406,7 @@ func TestPromoteSkipsCardsThatAreNotFreshStandaloneWork(t *testing.T) {
 	f.enqueue("foreign", backlogColumn, "urgent", time.Now())
 	f.kaneo.labels["foreign"] = []string{"repo:SomeoneElse/repo"}
 	f.enqueue("failed", backlogColumn, "urgent", time.Now())
-	f.saveRecord("failed", &workerCommand{ID: "old", Repo: "TestOwner/testrepo", Stage: "author", Phase: "finished", Column: authorColumn, Outcome: "author-failed"})
-	f.enqueue("moved", backlogColumn, "urgent", time.Now())
-	f.saveRecord(moveKey("moved"), &workflowMove{Task: "moved", From: authorColumn, To: backlogColumn})
+	f.worked("failed")
 	f.enqueue("parent", backlogColumn, "urgent", time.Now())
 	f.enqueue("child", backlogColumn, "urgent", time.Now())
 	f.kaneo.relations = []taskRelation{{Type: "subtask", Source: "parent", Target: "child"}}
@@ -398,7 +415,7 @@ func TestPromoteSkipsCardsThatAreNotFreshStandaloneWork(t *testing.T) {
 	f.promote(false)
 	f.wantColumns(map[string]string{
 		"fresh": authorColumn, "manual": backlogColumn, "unlabelled": backlogColumn, "foreign": backlogColumn,
-		"failed": backlogColumn, "moved": backlogColumn, "parent": backlogColumn, "child": backlogColumn,
+		"failed": backlogColumn, "parent": backlogColumn, "child": backlogColumn,
 	})
 }
 
@@ -406,8 +423,8 @@ func TestPromoteWithNoEligibleCardLeavesThePodsAsleep(t *testing.T) {
 	f := promotable(t)
 	f.enqueue("manual", backlogColumn, "urgent", time.Now())
 	f.kaneo.labels["manual"] = append(f.kaneo.labels["manual"], manualLabel)
-	if p := f.promote(false); p.promoted != "" {
-		t.Errorf("promote() promoted %q, want nothing", p.promoted)
+	if _, err := f.d.promote(t.Context(), false); !errors.Is(err, errHeld) {
+		t.Errorf("promote() error = %v, want a hold", err)
 	}
 	f.wantUntouched()
 }
