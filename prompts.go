@@ -95,7 +95,9 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	mode := stage
 	switch stage {
 	case "author":
-		payload.TimeoutSeconds, payload.Result = 3600, "author-v1"
+		// Leave room for checkpointing/reporting before the default four-hour
+		// stale-command recovery window, including resumed author work.
+		payload.TimeoutSeconds, payload.Result = int((3 * time.Hour).Seconds()), "author-v1"
 		if payload.PR > 0 {
 			switch {
 			case payload.Reworks == 0:
