@@ -52,6 +52,7 @@ func TestMetricsAreLabelledByRoute(t *testing.T) {
 // message naming the variable is the contract: it is what a crash loop
 // shows and what a person then greps config.yaml for.
 func TestStartupRefusesToRunWithoutItsSettings(t *testing.T) {
+	t.Setenv("KANEO_PROJECTS", "")
 	required := []string{"KANEO_WEBHOOK_SECRET", "KANEO_API_KEY", "KANEO_PROJECT_ID"}
 	for _, missing := range required {
 		t.Run(missing, func(t *testing.T) {

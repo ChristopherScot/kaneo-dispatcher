@@ -109,8 +109,8 @@ func TestDispatchingColumnLaunchesTheStageInItsPod(t *testing.T) {
 	if len(l[0].argv) != len(want)+1 || !slices.Equal(l[0].argv[:len(want)], want) || l[0].argv[len(want)] == "" {
 		t.Errorf("argv = %q, want %q", l[0].argv, want)
 	}
-	f.wantLog("msg=start task=CLA-22 repo=TestOwner/testrepo pod=claude-session-0 script=stage-author")
-	f.wantLog("msg=launched task=CLA-22 repo=TestOwner/testrepo rc=0")
+	f.wantLog("msg=start project=proj task=CLA-22 repo=TestOwner/testrepo pod=claude-session-0 script=stage-author")
+	f.wantLog("msg=launched project=proj task=CLA-22 repo=TestOwner/testrepo rc=0")
 }
 
 // The set sleeps at 0 replicas when idle, so the busy probe would fail
@@ -140,7 +140,7 @@ func TestFailedWakeIsLoggedAndNothingIsExecd(t *testing.T) {
 	if calls := f.pods.all(); len(calls) != 0 {
 		t.Errorf("exec'd into a set that did not wake: %v", calls)
 	}
-	f.wantLog(`card="t2: wake: claude-session not ready after 10m0s of waking (1 of 3 ready)"`)
+	f.wantLog(`card="proj: t2: wake: claude-session not ready after 10m0s of waking (1 of 3 ready)"`)
 }
 
 // Stages are pinned to pods by ordinal, so the wake must cover the
@@ -208,7 +208,7 @@ func TestBusyPodIsNotGivenASecondRun(t *testing.T) {
 	f.kaneo.labels["t2"] = []string{"repo:testrepo"}
 	f.signed("/", move("t2", "to-do"))
 	f.wantNoLaunch()
-	f.wantLog(`card="t2: pod busy"`)
+	f.wantLog(`card="proj: t2: pod busy"`)
 }
 
 // A failed probe must not read as idle: starting a second agent on a
@@ -285,7 +285,7 @@ func TestCardWithoutExactlyOneRepoLabelIsSkipped(t *testing.T) {
 			f.kaneo.labels["t2"] = tc.labels
 			f.signed("/", move("t2", "to-do"))
 			f.wantNoLaunch()
-			f.wantLog(`card="t2: card needs exactly one repo: label"`)
+			f.wantLog(`card="proj: t2: card needs exactly one repo: label"`)
 		})
 	}
 }
@@ -296,7 +296,7 @@ func TestLabelLookupFailureIsAnErrorNotNoLabel(t *testing.T) {
 	f.kaneo.labelErr = http.StatusBadGateway
 	f.signed("/", move("t2", "to-do"))
 	f.wantNoLaunch()
-	f.wantLog(`msg="reconcile error" card="t2: GET /api/label/task/t2`)
+	f.wantLog(`msg="reconcile error" card="proj: t2: GET /api/label/task/t2`)
 	f.wantLog("502")
 	if strings.Contains(f.log.String(), "exactly one repo") {
 		t.Error("a failed lookup was reported as a missing label")

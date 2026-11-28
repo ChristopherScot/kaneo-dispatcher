@@ -13,7 +13,7 @@ func TestJSONResponseValidation(t *testing.T) {
 		t.Run(body, func(t *testing.T) {
 			f := newFixture(t)
 			f.kaneo.board = json.RawMessage(body)
-			if _, err := f.d.reconcile(t.Context(), false); err == nil {
+			if result, err := f.d.reconcile(t.Context(), false); err == nil && len(result.errors) == 0 {
 				t.Fatalf("reconcile accepted invalid board %s", body)
 			}
 			f.wantUntouched()

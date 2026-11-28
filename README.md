@@ -1,6 +1,6 @@
 # kaneo-dispatcher
 
-Turns a card move on the Kaneo board into a run in a Claude session pod.
+Schedules cards from configured Kaneo projects into a shared Claude worker pool.
 Owned by me-myself-and-i.
 
 Kaneo posts a `task.status_changed` webhook here whenever a card changes
@@ -71,6 +71,82 @@ after the command's stage, repository, dependencies and column visit are checked
 Historical work-start comments are still recognized during rollout. New workers
 report starts to the dispatcher rather than posting their own receipt comments.
 
+## Project configuration
+
+`KANEO_PROJECTS` is a manually maintained JSON list in `config.yaml`. All projects
+currently use the `default` flow; omitting `flow` selects it. Project order has
+no scheduling priority. Replace `KANEO_PROJECT_ID` with this setting; do not set
+both:
+
+```yaml
+env:
+    KANEO_PROJECTS: |
+        [
+          {"id": "pwz0urubiajnchag39tcbjkl", "flow": "default"},
+          {"id": "wof8wnz2oryl18f4o326ki3x", "flow": "default"}
+        ]
+```
+
+The old `KANEO_PROJECT_ID` remains supported as a single-project configuration.
+Empty lists/IDs, duplicate projects, unknown fields/flows and malformed JSON fail
+startup. This is an allowlist: a webhook is only a scheduling nudge, and cannot
+cause an unlisted project's tasks to run. Creation directly in To Do is picked
+up by reconciliation even without a status-change webhook.
+
+Before adding a project, prepare exactly one of each required column **slug**:
+`backlog`, `to-do`, `in-progress`, `in-review`, `needs-human-review`, `mergeable`,
+`done`. Extra columns are inert. Give executable leaf tickets exactly one
+`repo:` label. Parent/child plans and dependencies must remain within the same
+project. Configure/verify Kaneo webhook delivery for prompt pickup; the
+five-minute sweep also covers every configured project.
+
+Every sweep validates each board before processing its cards. Missing boards,
+missing/duplicate required columns and card eligibility errors are reported with
+project IDs; another healthy project can still progress. Shared authentication,
+API cooldown, command-store uncertainty and worker locks remain shared. All
+projects compete for the same three stage slots using priority then FIFO.
+
+Project-sensitive operations use an immutable scope pointing to the shared
+clients, locks and stores. The concrete flow boundary in `flows.go` selects the
+existing routes, required columns, ticket transitions, sequential plan decisions
+and prompt construction. Only `default` revision 1 exists today. Future different
+flows need explicit implementations; incompatible revisions must retain their
+old semantics until outstanding commands finish.
+
+Commands persist their project, flow and revision alongside the frozen prompt.
+Reports use that recorded scope and recheck the task's actual project before
+writing. Moving a task to another project invalidates the old command. Removing
+a project from configuration prevents new scheduling, but its already-issued
+commands may finish and still reserve shared stage capacity. Removal is not a
+cancellation mechanism.
+
+Legacy commands recover their identity from a valid frozen prompt, then persist
+it through the existing guarded command-store update before completion clears
+the prompt. A legacy command with no trustworthy identity is held for explicit
+inspection/recovery; the dispatcher never guesses the first configured project.
+Finished legacy records without a prompt remain historical merge evidence but
+cannot authorize new worker reports.
+
+### Rollout and rollback
+
+1. Deploy the new binary with the existing single-project setting. Verify the
+   original board and in-flight command reports, and wait until **all older
+   dispatcher replicas are gone**. Old binaries can discard new command fields
+   when rewriting records.
+2. Prepare the new board (currently missing Backlog, Needs Human Review and
+   Mergeable), check API-key access and webhook delivery, then replace the old
+   setting with the list above and run `homelabctl render`. Keep new work in
+   Backlog while validating the rollout. A signed `POST /reconcile?dry` checks
+   board compatibility and selection without launching workers or moving cards;
+   it does not prove live worker acceptance or the full lifecycle.
+3. Move one controlled, repository-labelled ticket to To Do and verify author →
+   test → merge, alongside continued processing of the original project.
+
+Once commands exist for additional projects, rollback must retain a
+multi-project-capable image until those commands finish or are explicitly
+recovered. Removing a project does not discard its commands or release their
+reservations. No worker protocol or Claude pod manifest change is required.
+
 ## Repository scope
 
 All worker stages operate on `ChristopherScot/*`, configured by `NIGHTLY_OWNER`.
@@ -99,8 +175,8 @@ change with this policy.
 
 ## Priority queues
 
-Status webhooks, worker completion reports, and the every-minute reconciler all
-select from the same board queues. Each worker stage has one slot. Eligible
+Status webhooks, worker completion reports, and the five-minute reconciler all
+select from the same queues across configured projects. Each worker stage has one slot. Eligible
 cards are selected **Urgent → High → Medium → Low → No priority**, with FIFO
 within each priority. FIFO uses the latest status-change timestamp, or creation
 time for a card created directly in its current column. Equal timestamps use
@@ -125,8 +201,11 @@ a stopped worker does not hold other cards behind its retry timeout. An uncertai
 command or merge holds its stage for explicit recovery.
 
 Slow sweeps are coalesced; changes arriving during one are picked up by the
-next webhook or minute sweep. Each pass attempts at most one card per stage.
-Read failures that prevent ordering hold the affected stage for that pass.
+next webhook or five-minute sweep. A project-local rejection can advance to the
+next candidate; an accepted launch, busy worker or uncertain launch consumes the
+shared stage slot for that pass. Read failures that prevent ordering hold only
+the affected project's stage candidates. Shared command-store uncertainty and
+worker reservations still apply across all projects.
 Existing PRs or integration statuses do not suppress recovery: the stage owns
 resuming unfinished work. Unmerged human-review cards remain parked. Busy
 workers are reported as skipped, and failed launches as errors.
@@ -140,8 +219,9 @@ backlog card to To Do. The `kaneo-promote` CronJob in `claude-pods/` calls it
 once a day; the schedule is the on/off switch and the once-a-day limit. A pass
 promotes only when all of these hold, checked cheapest first:
 
-1. To Do, In Progress, In Review and Mergeable are empty. Needs Human Review
-   and Done do not count: nothing is running there.
+1. To Do, In Progress, In Review and Mergeable are empty on every configured
+   board, since the boards share the session pods. Needs Human Review and Done
+   do not count: nothing is running there.
 2. No stage holds an unacknowledged, transitional or unverified-merge command.
 3. A backlog card qualifies: automation has never issued a command for it or
    moved it, and it passes the launch gate (not `workflow:manual`, no unmet
@@ -152,8 +232,8 @@ promotes only when all of these hold, checked cheapest first:
 5. The work account has more than `AUTOPROMOTE_MIN_REMAINING` (0.5) of both
    its five-hour and seven-day windows left.
 
-The chosen card is the first by the same Urgent → No priority, oldest-first
-order the stage queues use, and moves through `backlog-promoted`. The author
+The chosen card is the first across all configured boards by the same
+Urgent → No priority, oldest-first order the stage queues use, and moves through `backlog-promoted`. The author
 then picks it up through the ordinary webhook and sweep path.
 
 Usage is read by `usage.sh` in the author pod: a one-line Haiku request through

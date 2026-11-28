@@ -13,11 +13,18 @@ import (
 // boardWith is a board holding one card in one column, plus a very old
 // card in an inert column that must never be looked at.
 func boardWith(column, id, ticket, createdAt string) map[string]any {
-	return map[string]any{"data": map[string]any{"columns": []map[string]any{
-		{"slug": column, "tasks": []map[string]any{{"id": id, "ticketId": ticket, "createdAt": createdAt}}},
-		{"slug": "done", "tasks": []map[string]any{}},
-		{"slug": "backlog", "tasks": []map[string]any{{"id": "waiting", "ticketId": "T-9", "createdAt": ago(99 * time.Hour)}}},
-	}}}
+	columns := []map[string]any{}
+	for _, slug := range ticketColumns {
+		tasks := []map[string]any{}
+		if slug == column {
+			tasks = append(tasks, map[string]any{"id": id, "ticketId": ticket, "createdAt": createdAt})
+		}
+		if slug == "backlog" {
+			tasks = append(tasks, map[string]any{"id": "waiting", "ticketId": "T-9", "createdAt": ago(99 * time.Hour)})
+		}
+		columns = append(columns, map[string]any{"slug": slug, "tasks": tasks})
+	}
+	return map[string]any{"data": map[string]any{"columns": columns}}
 }
 
 // moved records that a card changed column `when` ago, among other
@@ -108,7 +115,7 @@ func TestStrandedInProgressCardIsHandedBackToTheAuthor(t *testing.T) {
 	// The existing PR is for the author to resume.
 	f.github.prs["TestOwner:fix/t1"] = openPR("abc")
 	s := f.reconcile(false)
-	if len(s.redispatched) != 1 || s.redispatched[0] != "T-1 (in-progress, 5h)" {
+	if len(s.redispatched) != 1 || s.redispatched[0] != "proj: T-1 (in-progress, 5h)" {
 		t.Errorf("sweep = %+v, want T-1 handed back after 5h in in-progress", s)
 	}
 	l := f.pods.launches()
@@ -135,7 +142,7 @@ func TestStaleCardWithNoWorkIsRedispatched(t *testing.T) {
 	f := newFixture(t)
 	f.stale("to-do")
 	s := f.reconcile(false)
-	if len(s.redispatched) != 1 || s.redispatched[0] != "T-1 (to-do, 5h)" {
+	if len(s.redispatched) != 1 || s.redispatched[0] != "proj: T-1 (to-do, 5h)" {
 		t.Errorf("redispatched = %v, want T-1 after 5h in to-do", s.redispatched)
 	}
 	l := f.pods.launches()
@@ -149,7 +156,7 @@ func TestDryRunReportsWithoutLaunching(t *testing.T) {
 	f := newFixture(t)
 	f.stale("to-do")
 	s := f.reconcile(true)
-	if len(s.redispatched) != 1 || s.redispatched[0] != "T-1 (to-do, 5h) [dry-run]" {
+	if len(s.redispatched) != 1 || s.redispatched[0] != "proj: T-1 (to-do, 5h) [dry-run]" {
 		t.Errorf("redispatched = %v, want a dry-run line", s.redispatched)
 	}
 	if calls := f.pods.all(); len(calls) != 0 {
@@ -253,7 +260,7 @@ func TestFailedWakeDuringASweepIsAnErrorNotARedispatch(t *testing.T) {
 	f.stale("to-do")
 	f.pods.wakeErr = errors.New("cannot scale claude-session to 3: forbidden")
 	s := f.reconcile(false)
-	if len(s.errors) != 1 || !strings.Contains(s.errors[0], "T-1: wake: cannot scale") {
+	if len(s.errors) != 1 || !strings.Contains(s.errors[0], "proj: T-1: wake: cannot scale") {
 		t.Errorf("errors = %v, want the wake failure under T-1", s.errors)
 	}
 	if len(s.redispatched) != 0 {
@@ -268,7 +275,7 @@ func TestGitHubFailureIsReportedNotTreatedAsNoWork(t *testing.T) {
 	f.stale("to-do")
 	f.github.fail = http.StatusUnauthorized
 	s := f.reconcile(false)
-	if len(s.errors) != 1 || !strings.HasPrefix(s.errors[0], "T-1: ") || len(s.redispatched) != 0 {
+	if len(s.errors) != 1 || !strings.HasPrefix(s.errors[0], "proj: T-1: ") || len(s.redispatched) != 0 {
 		t.Errorf("sweep = %+v, want one error and no redispatch", s)
 	}
 	f.wantNoLaunch()
@@ -291,7 +298,7 @@ func TestSkipReasonsReadTheSameAsTheWebhookLogs(t *testing.T) {
 	f.stale("to-do")
 	f.kaneo.labels["t1"] = []string{"repo:Other/elsewhere"}
 	s := f.reconcile(true)
-	want := `T-1: workflow blocked: repository "Other/elsewhere" is outside allowed owner TestOwner/*`
+	want := `proj: T-1: workflow blocked: repository "Other/elsewhere" is outside allowed owner TestOwner/*`
 	if len(s.skipped) != 1 || s.skipped[0] != want {
 		t.Errorf("skipped = %v, want [%q]", s.skipped, want)
 	}
@@ -300,7 +307,7 @@ func TestSkipReasonsReadTheSameAsTheWebhookLogs(t *testing.T) {
 func TestUnreadableBoardIsAnError(t *testing.T) {
 	f := newFixture(t)
 	f.kaneo.board = map[string]any{"error": "nope"}
-	if _, err := f.d.reconcile(t.Context(), false); err == nil {
+	if result, err := f.d.reconcile(t.Context(), false); err == nil && len(result.errors) == 0 {
 		t.Error("a board that is not a board was swept without error")
 	}
 }
@@ -319,14 +326,14 @@ func TestReconcileEndpoint(t *testing.T) {
 	if w := f.signed("/reconcile?dry", ""); w.Code != http.StatusAccepted {
 		t.Errorf("signed dry POST = %d, want 202", w.Code)
 	}
-	f.wantLog(`card="T-1 (to-do, 5h) [dry-run]"`)
+	f.wantLog(`card="proj: T-1 (to-do, 5h) [dry-run]"`)
 	f.wantNoLaunch()
 
 	// Only the flag is a dry run, not any URL that happens to spell it.
 	if w := f.signed("/reconcile?foundry=1", ""); w.Code != http.StatusAccepted {
 		t.Errorf("signed POST = %d, want 202", w.Code)
 	}
-	f.wantLog(`card="T-1 (to-do, 5h)"`)
+	f.wantLog(`card="proj: T-1 (to-do, 5h)"`)
 	if len(f.pods.launches()) != 1 {
 		t.Error("a real sweep did not launch the stuck card's stage")
 	}

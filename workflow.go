@@ -75,15 +75,15 @@ type workflowTask struct {
 // earlier move cannot leave the next decision using old board facts.
 // A pass is sequential; these maps are never shared between requests.
 type workflowRead struct {
-	*dispatcher
+	*projectDispatcher
 	tasks      map[string]workflowTask
 	links      map[string][]taskRelation
 	generation uint64
 }
 
-func (d *dispatcher) readWorkflow() *workflowRead {
+func (d *projectDispatcher) readWorkflow() *workflowRead {
 	_, generation := d.kaneoLimit.state()
-	return &workflowRead{dispatcher: d, tasks: make(map[string]workflowTask), links: make(map[string][]taskRelation), generation: generation}
+	return &workflowRead{projectDispatcher: d, tasks: make(map[string]workflowTask), links: make(map[string][]taskRelation), generation: generation}
 }
 
 func (r *workflowRead) fresh() bool {
@@ -95,7 +95,7 @@ func (r *workflowRead) workflowTask(ctx context.Context, id string) (workflowTas
 	if task, ok := r.tasks[id]; ok {
 		return task, nil
 	}
-	task, err := r.dispatcher.workflowTask(ctx, id)
+	task, err := r.projectDispatcher.workflowTask(ctx, id)
 	if err == nil {
 		r.tasks[id] = task
 	}
@@ -139,7 +139,7 @@ func relationChildren(relations []taskRelation, id string) []string {
 	return slices.Compact(children)
 }
 
-func (d *dispatcher) workflowTask(ctx context.Context, id string) (workflowTask, error) {
+func (d *projectDispatcher) workflowTask(ctx context.Context, id string) (workflowTask, error) {
 	var task workflowTask
 	if err := d.kaneo(ctx, "/task/"+url.PathEscape(id), &task); err != nil {
 		return task, err
@@ -168,7 +168,7 @@ func (d *dispatcher) manualTask(ctx context.Context, id string) (bool, error) {
 	return false, nil
 }
 
-func (d *dispatcher) completedWork(ctx context.Context, id string) (bool, error) {
+func (d *projectDispatcher) completedWork(ctx context.Context, id string) (bool, error) {
 	return d.readWorkflow().completedWork(ctx, id)
 }
 
@@ -545,7 +545,7 @@ func nextWorkflow(ctx context.Context, state workflow, seen workflowObservation)
 // workflowParent runs state-only transitions until it holds or performs the
 // child activation/final completion. Every iteration rereads durable state;
 // retries and overlapping replicas use exactly the same transition table.
-func (d *dispatcher) workflowParent(ctx context.Context, id string, children []string, dry bool) (cardResult, error) {
+func (d *projectDispatcher) workflowParent(ctx context.Context, id string, children []string, dry bool) (cardResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	result := cardResult{skipped, id + ": sequential workflow"}
@@ -587,7 +587,7 @@ func (d *dispatcher) workflowParent(ctx context.Context, id string, children []s
 			return result, err
 		}
 		seen := workflowObservation{ParentID: id, ParentStatus: parent.Status}
-		work, err := d.taskWork(ctx, id, routes[authorColumn])
+		work, err := d.taskWork(ctx, id, d.flow.routes()[authorColumn])
 		if err != nil {
 			return result, err
 		}
@@ -599,7 +599,7 @@ func (d *dispatcher) workflowParent(ctx context.Context, id string, children []s
 				return result, err
 			}
 			seen.ChildStatus = task.Status
-			work, err := d.taskWork(ctx, child, routes[authorColumn])
+			work, err := d.taskWork(ctx, child, d.flow.routes()[authorColumn])
 			if err != nil {
 				return result, err
 			}
@@ -612,7 +612,7 @@ func (d *dispatcher) workflowParent(ctx context.Context, id string, children []s
 				return result, err
 			}
 			if seen.ChildDone && state.Index+1 < len(order) {
-				work, err := d.taskWork(ctx, order[state.Index+1], routes[authorColumn])
+				work, err := d.taskWork(ctx, order[state.Index+1], d.flow.routes()[authorColumn])
 				if err != nil {
 					return result, err
 				}
@@ -628,7 +628,7 @@ func (d *dispatcher) workflowParent(ctx context.Context, id string, children []s
 				return result, fmt.Errorf("workflow intent names a task other than its parent or current child")
 			}
 		}
-		decision, err := nextWorkflow(ctx, *state, seen)
+		decision, err := d.flow.nextWorkflow(ctx, *state, seen)
 		if err != nil {
 			return result, err
 		}
@@ -701,7 +701,7 @@ func (d *dispatcher) workflowParent(ctx context.Context, id string, children []s
 
 // workflowGate is used both before waking and immediately before launching.
 // It also applies to direct child drags, so a webhook cannot bypass the queue.
-func (d *dispatcher) workflowGate(ctx context.Context, id string) error {
+func (d *projectDispatcher) workflowGate(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	for {
@@ -714,7 +714,7 @@ func (d *dispatcher) workflowGate(ctx context.Context, id string) error {
 }
 
 func (read *workflowRead) gate(ctx context.Context, id string) error {
-	d := read.dispatcher
+	d := read.projectDispatcher
 	manual, err := d.manualTask(ctx, id)
 	if err != nil {
 		return err

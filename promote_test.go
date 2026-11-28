@@ -43,7 +43,7 @@ func TestPromoteMovesHighestPriorityThenOldest(t *testing.T) {
 	f.enqueue("high-new", backlogColumn, "high", base.Add(time.Minute))
 	f.enqueue("high-old", backlogColumn, "high", base)
 	p := f.promote(false)
-	if !strings.HasPrefix(p.promoted, "high-old") || f.status("high-old") != authorColumn {
+	if !strings.HasPrefix(p.promoted, "proj: high-old") || f.status("high-old") != authorColumn {
 		t.Fatalf("promoted %q; high-old is %v", p.promoted, f.status("high-old"))
 	}
 	if f.status("high-new") != backlogColumn || f.status("low") != backlogColumn || f.kaneo.puts != 1 {
@@ -213,5 +213,32 @@ func TestBacklogPromotionIsTheOnlyAutomatedExitFromBacklogBesidesWorkflows(t *te
 	}
 	if _, err := fsmEvent(t.Context(), newTicketFSM("in-review"), "backlog-promoted"); err == nil {
 		t.Fatal("backlog-promoted accepted outside backlog")
+	}
+}
+
+func TestPromoteHoldsWhenAnotherBoardIsBusy(t *testing.T) {
+	f := promotable(t)
+	f.addProject("second")
+	f.enqueue("waiting", backlogColumn, "urgent", time.Now())
+	f.enqueueProject("second", "working", "in-review", "low", time.Now())
+	if p := f.promote(false); !strings.HasPrefix(p.held, "second: pipeline busy") || f.status("waiting") != backlogColumn {
+		t.Fatalf("promoted while another board shares the pods: %+v", p)
+	}
+	f.wantUntouched()
+}
+
+func TestPromotePicksTheBestCardAcrossBoards(t *testing.T) {
+	f := promotable(t)
+	f.addProject("second")
+	base := time.Now().Add(-time.Hour)
+	f.enqueue("first-board-high", backlogColumn, "high", base)
+	f.enqueueProject("second", "second-board-urgent", backlogColumn, "urgent", base.Add(time.Minute))
+	f.enqueueProject("unlisted", "unlisted-urgent", backlogColumn, "urgent", base.Add(-time.Hour))
+	p := f.promote(false)
+	if !strings.HasPrefix(p.promoted, "second: second-board-urgent") || f.status("second-board-urgent") != authorColumn {
+		t.Fatalf("promoted %q", p.promoted)
+	}
+	if f.status("first-board-high") != backlogColumn || f.status("unlisted-urgent") != backlogColumn || f.kaneo.puts != 1 {
+		t.Fatal("more than one card, or an unlisted board's card, moved")
 	}
 }

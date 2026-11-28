@@ -36,9 +36,9 @@ env:
     # *.home.chrisscotmartin.com. The webhook payload carries no labels,
     # so the repo: label is read back from this API.
     KANEO_API_URL: http://kaneo.kaneo.svc.cluster.local:5173
-    # The claude-pods board, which is what the reconcile sweep reads.
-    # Named here so this file says which board the deployment serves;
-    # the branch prefix keeps the default used by the workers.
+    # First rollout keeps the original board and compatibility setting. After
+    # all old replicas drain, replace this with KANEO_PROJECTS (never set both).
+    # See README.md, Project configuration, for the two-project JSON list.
     KANEO_PROJECT_ID: pwz0urubiajnchag39tcbjkl
 
 # Everything the dispatcher reads from Vault, in one place. The policy
