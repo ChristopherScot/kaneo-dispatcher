@@ -512,16 +512,19 @@ func TestBacklogPromotedEventOnlyLeavesBacklog(t *testing.T) {
 }
 
 func TestPromoteQueuesUnknownPriorityLast(t *testing.T) {
-	f := promotable(t)
-	f.enqueue("unknown", backlogColumn, "someday", time.Now().Add(-time.Hour))
-	f.enqueue("none", backlogColumn, "", time.Now())
-	f.promote(false)
-	f.wantColumns(map[string]string{"none": authorColumn, "unknown": backlogColumn})
-
-	f = promotable(t)
-	f.enqueue("unknown", backlogColumn, "someday", time.Now())
-	f.promote(false)
-	f.wantColumns(map[string]string{"unknown": authorColumn})
+	t.Run("behind_no_priority", func(t *testing.T) {
+		f := promotable(t)
+		f.enqueue("unknown", backlogColumn, "someday", time.Now().Add(-time.Hour))
+		f.enqueue("none", backlogColumn, "", time.Now())
+		f.promote(false)
+		f.wantColumns(map[string]string{"none": authorColumn, "unknown": backlogColumn})
+	})
+	t.Run("still_promoted_alone", func(t *testing.T) {
+		f := promotable(t)
+		f.enqueue("unknown", backlogColumn, "someday", time.Now())
+		f.promote(false)
+		f.wantColumns(map[string]string{"unknown": authorColumn})
+	})
 }
 
 func TestPromotePassesOverACardWhoseLastMoveIsUnresolved(t *testing.T) {
@@ -582,5 +585,23 @@ func TestReadUsageReportsTheProbesOwnError(t *testing.T) {
 	_, err := readUsage(t.Context(), "claude-session-0", run)
 	if err == nil || !strings.Contains(err.Error(), "no work account token") {
 		t.Errorf("readUsage() error = %v, want it to carry the probe's stderr", err)
+	}
+}
+
+func TestPromoteRechecksTheChosenCardsGateBeforeClaiming(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("c", backlogColumn, "medium", time.Now())
+	f.d.usage = func(context.Context, string) (claudeUsage, error) {
+		f.kaneo.mu.Lock()
+		defer f.kaneo.mu.Unlock()
+		f.kaneo.labels["c"] = append(f.kaneo.labels["c"], manualLabel) // marked manual meanwhile
+		return claudeUsage{FiveHour: usageWindow{Utilization: 0.1}, SevenDay: usageWindow{Utilization: 0.1}}, nil
+	}
+	if _, err := f.d.promote(t.Context(), false); !errors.Is(err, errHeld) {
+		t.Errorf("promote() error = %v, want a hold", err)
+	}
+	f.wantColumns(map[string]string{"c": backlogColumn})
+	if last, err := f.d.lastPromotion(t.Context()); err != nil || last.Day != "" {
+		t.Errorf("lastPromotion() = %+v, %v; want no claim spent on an ineligible card", last, err)
 	}
 }

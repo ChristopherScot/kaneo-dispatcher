@@ -238,8 +238,9 @@ could move:
    it to To Do still retries it. A card sent back before work started is
    eligible again. "Past To Do" is the flow's column order; a move whose
    destination Kaneo did not record, or into a column the flow does not know,
-   counts. Kaneo returns a task's full history when no limit is requested, and
-   the dispatcher requests none. A card with an unresolved move is logged at
+   counts. Kaneo (v2.48.0) returns a task's full history when no limit is
+   requested, and the dispatcher requests none; recheck this when upgrading
+   Kaneo, since a truncated history would make a worked card look fresh. A card with an unresolved move is logged at
    Error and passed over, so it cannot hold every later day.
 5. Every session pod's lock is free, after waking the set.
 6. The work account has more than `AUTOPROMOTE_MIN_REMAINING` (required; set in
@@ -255,8 +256,8 @@ is the first across all configured boards by the same Urgent → No priority,
 oldest-first order the stage queues use, and moves through `backlog-promoted`.
 The author then picks it up through the ordinary webhook and sweep path.
 
-Waking and probing take minutes, so checks 1 and 2 are read again just before
-the move; the pods' locks reflect the moment they were probed. The pass then
+Waking and probing take minutes, so checks 1 and 2, and the chosen card's
+launch gate and label, are read again just before the move; the pods' locks reflect the moment they were probed. The pass then
 claims the day, read at that moment, together with the chosen card, in the
 `kaneo-promotion` ConfigMap through a resourceVersion-conditional write. A
 claim never moves the day backwards, so a replica whose clock lags just past

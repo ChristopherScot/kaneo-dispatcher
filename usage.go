@@ -114,7 +114,7 @@ type keepFirst struct {
 
 func (k *keepFirst) Write(p []byte) (int, error) {
 	if room := k.n - k.buf.Len(); room > 0 {
-		k.buf.Write(p[:min(len(p), room)])
+		_, _ = k.buf.Write(p[:min(len(p), room)]) // bytes.Buffer.Write never returns an error
 	}
 	return len(p), nil
 }
