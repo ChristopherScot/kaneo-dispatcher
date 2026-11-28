@@ -52,24 +52,25 @@ func (d *dispatcher) commandStore(ctx context.Context) (*corev1.ConfigMap, error
 	return cm, err
 }
 
-// The command store holds three kinds of key besides bare task-id command
-// records. This is the one place that layout is written down.
+// The command store holds two kinds of key besides bare task-id command
+// records. This is the one place that layout is written down. Every
+// dispatcher version reads this store, so a new kind of key belongs in its
+// own ConfigMap, as daily promotion's do.
 const (
 	movePrefix     = "move."     // a ticket move's one-shot intent
 	revertedPrefix = "reverted." // evidence that a merge was reverted
-	promotionKey   = "promote.last"
 )
 
 func moveKey(id string) string { return movePrefix + id }
 
 // isCommandRecord is true for keys holding a workerCommand.
 func isCommandRecord(key string) bool {
-	return !strings.HasPrefix(key, movePrefix) && !strings.HasPrefix(key, revertedPrefix) && key != promotionKey
+	return !strings.HasPrefix(key, movePrefix) && !strings.HasPrefix(key, revertedPrefix)
 }
 
 // automationTouched is true once the dispatcher has issued a command for the
-// card or moved it. Archiving must keep these records for cards still in
-// Backlog; see the README.
+// card or moved it. Archiving may remove these records; promotion also keeps
+// its own durable mark (markAttempted).
 func automationTouched(cm *corev1.ConfigMap, id string) bool {
 	return cm.Data[id] != "" || cm.Data[moveKey(id)] != ""
 }
@@ -224,6 +225,14 @@ func (d *projectDispatcher) applyMove(ctx context.Context, move *ticketMove, dry
 		}
 		if previous.From == intent.From && previous.Visit.Equal(intent.Visit) {
 			return false, blocked("previous move of %s has an uncertain outcome", intent.Task)
+		}
+	}
+	// A card automation sends into or out of Backlog is never fresh work for
+	// daily promotion again. Marked before the intent is claimed, so a failed
+	// mark leaves nothing to recover.
+	if intent.From == backlogColumn || intent.To == backlogColumn {
+		if err := d.markAttempted(ctx, intent.Task); err != nil {
+			return false, err
 		}
 	}
 	if err := d.saveCommandRecord(ctx, cm, key, &intent); err != nil {

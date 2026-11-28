@@ -38,14 +38,14 @@ const sessionSet = "claude-session"
 //
 // The usage probe is the one exec whose output matters; it reuses the same
 // stream with a bounded stdout instead of a second exec path.
-func newPodClient(ns string) (execer, waker, usageReader, typedcorev1.ConfigMapInterface, error) {
+func newPodClient(ns string) (podClient, error) {
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("in-cluster config: %w", err)
+		return podClient{}, fmt.Errorf("in-cluster config: %w", err)
 	}
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return podClient{}, err
 	}
 
 	run := func(ctx context.Context, pod string, argv []string, stdout io.Writer) (int, error) {
@@ -82,7 +82,16 @@ func newPodClient(ns string) (execer, waker, usageReader, typedcorev1.ConfigMapI
 	wake := func(ctx context.Context) error {
 		return wakeSet(ctx, cs.AppsV1().StatefulSets(ns), int32(wakeReplicas()))
 	}
-	return exec, wake, usage, cs.CoreV1().ConfigMaps(ns), nil
+	return podClient{exec: exec, wake: wake, usage: usage, maps: cs.CoreV1().ConfigMaps(ns)}, nil
+}
+
+// podClient is everything the dispatcher reaches in the cluster: the
+// session pods, and the runtime ConfigMaps beside them.
+type podClient struct {
+	exec  execer
+	wake  waker
+	usage usageReader
+	maps  typedcorev1.ConfigMapInterface
 }
 
 const (

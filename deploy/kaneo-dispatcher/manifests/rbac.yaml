@@ -27,7 +27,7 @@ rules:
     verbs: ["create"]
   - apiGroups: [""]
     resources: ["configmaps"]
-    resourceNames: ["kaneo-workflows", "kaneo-commands"]
+    resourceNames: ["kaneo-workflows", "kaneo-commands", "kaneo-promotion"]
     verbs: ["get", "update"]
   - apiGroups: [""]
     resources: ["pods/exec"]

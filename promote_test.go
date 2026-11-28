@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // A rate_limit_event as Claude Code 2.1 printed it in claude-session-1.
@@ -99,13 +102,13 @@ func TestPromoteRequiresMoreThanTheThresholdLeftInBothWindows(t *testing.T) {
 		fiveHour, sevenDay float64
 		moves              bool
 	}{
-		{"both under half used", 0.5, 0.49, 0.49, true},
-		{"five-hour at half", 0.5, 0.5, 0.1, false},
-		{"seven-day at half", 0.5, 0.1, 0.5, false},
-		{"both mostly used", 0.5, 0.9, 0.9, false},
-		{"exactly at a 30% threshold", 0.3, 0.7, 0.1, false},
-		{"just under a 30% threshold", 0.3, 0.6999, 0.1, true},
-		{"exactly at a 20% threshold", 0.2, 0.1, 0.8, false},
+		{name: "both_under_half", minRemaining: 0.5, fiveHour: 0.49, sevenDay: 0.49, moves: true},
+		{name: "five_hour_at_half", minRemaining: 0.5, fiveHour: 0.5, sevenDay: 0.1},
+		{name: "seven_day_at_half", minRemaining: 0.5, fiveHour: 0.1, sevenDay: 0.5},
+		{name: "both_mostly_used", minRemaining: 0.5, fiveHour: 0.9, sevenDay: 0.9},
+		{name: "at_30pct_threshold", minRemaining: 0.3, fiveHour: 0.7, sevenDay: 0.1},
+		{name: "under_30pct_threshold", minRemaining: 0.3, fiveHour: 0.6999, sevenDay: 0.1, moves: true},
+		{name: "at_20pct_threshold", minRemaining: 0.2, fiveHour: 0.1, sevenDay: 0.8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := promotable(t)
@@ -182,25 +185,114 @@ func TestPromoteMovesAtMostOneCardPerDay(t *testing.T) {
 	f.wantColumns(map[string]string{"first": "done", "second": backlogColumn})
 }
 
-func TestPromoteClaimsTodayOnlyOnce(t *testing.T) {
+func TestPromoteClaimsEachDayOnceAcrossReplicas(t *testing.T) {
 	f := promotable(t)
-	f.saveRecord("unrelated", "x") // the store exists, so both replicas update it
-	today := time.Now().UTC().Format(time.DateOnly)
-	first, err := f.d.commandStore(t.Context())
+	today := f.d.today()
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- f.d.claimPromotion(t.Context(), today) }()
+	}
+	var won, lost int
+	for range 2 {
+		switch err := <-results; {
+		case err == nil:
+			won++
+		case errors.Is(err, errAlreadyPromoted):
+			lost++
+		default:
+			t.Fatalf("claimPromotion(%s) error = %v", today, err)
+		}
+	}
+	if won != 1 || lost != 1 {
+		t.Errorf("two claims for %s: %d won, %d already promoted; want 1 and 1", today, won, lost)
+	}
+}
+
+func TestPromoteRunsAgainTheNextDay(t *testing.T) {
+	f := promotable(t)
+	now := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
+	f.d.now = func() time.Time { return now }
+	f.enqueue("first", backlogColumn, "high", time.Now().Add(-time.Hour))
+	f.enqueue("second", backlogColumn, "low", time.Now())
+	f.promote(false)
+	f.kaneo.tasks["first"]["status"] = "done"
+	now = now.Add(24 * time.Hour)
+	f.promote(false)
+	f.wantColumns(map[string]string{"second": authorColumn})
+}
+
+func TestPromoteClaimsTheDayItMovesIn(t *testing.T) {
+	f := promotable(t)
+	now := time.Date(2026, 11, 28, 23, 59, 0, 0, time.UTC)
+	f.d.now = func() time.Time { return now }
+	f.d.usage = func(context.Context, string) (claudeUsage, error) {
+		now = now.Add(5 * time.Minute) // the probe runs past midnight
+		return claudeUsage{FiveHour: usageWindow{Utilization: 0.1}, SevenDay: usageWindow{Utilization: 0.1}}, nil
+	}
+	f.enqueue("first", backlogColumn, "high", time.Now().Add(-time.Hour))
+	f.enqueue("second", backlogColumn, "low", time.Now())
+	f.promote(false)
+	f.kaneo.tasks["first"]["status"] = "done"
+	f.promote(false) // still 29 November, which the first pass claimed
+	f.wantColumns(map[string]string{"first": "done", "second": backlogColumn})
+}
+
+func TestPromoteSkipsCardsAutomationSentBackEvenAfterArchiving(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("failed", "in-progress", "urgent", time.Now().Add(-time.Hour))
+	scope, err := f.d.projectScope(f.d.projects[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A second replica reads the store before the first claim lands.
-	stale, err := f.d.commandStore(t.Context())
+	work, err := f.d.taskWork(t.Context(), "failed", stage{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.d.claimPromotion(t.Context(), first, today); err != nil {
-		t.Fatalf("first claimPromotion() error = %v", err)
+	if moved, err := scope.moveTicket(t.Context(), "failed", "in-progress", "author-failed", work.enteredAt, false); err != nil || !moved {
+		t.Fatalf("moveTicket(author-failed) = %v, %v; want true, nil", moved, err)
 	}
-	if err := f.d.claimPromotion(t.Context(), stale, today); !errors.Is(err, errAlreadyPromoted) {
-		t.Errorf("racing claimPromotion() error = %v, want errAlreadyPromoted", err)
+	// An operator archives the command store, dropping the move record.
+	cm, err := f.d.commandStore(t.Context())
+	if err != nil {
+		t.Fatal(err)
 	}
+	cm.Data = map[string]string{}
+	if _, err := f.d.workflows.Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	f.enqueue("fresh", backlogColumn, "low", time.Now())
+	f.promote(false)
+	f.wantColumns(map[string]string{"failed": backlogColumn, "fresh": authorColumn})
+}
+
+func TestPromoteLeavesTheCommandStoreReadableByOlderDispatchers(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("c", backlogColumn, "medium", time.Now())
+	f.promote(false)
+	cm, err := f.d.commandStore(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Before this change, stageAvailable skipped only these two prefixes and
+	// read every other key as a command.
+	for key := range cm.Data {
+		if strings.HasPrefix(key, "move.") || strings.HasPrefix(key, "reverted.") {
+			continue
+		}
+		if _, err := readCommand(cm, key); err != nil {
+			t.Errorf("command store key %q is unreadable as a command: %v", key, err)
+		}
+	}
+}
+
+func TestPromoteSkipsACardNothingDates(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("undated", backlogColumn, "urgent", time.Now())
+	f.kaneo.activity["undated"] = nil
+	delete(f.kaneo.tasks["undated"], "createdAt")
+	f.enqueue("dated", backlogColumn, "low", time.Now())
+	f.promote(false)
+	f.wantColumns(map[string]string{"undated": backlogColumn, "dated": authorColumn})
 }
 
 func TestPromoteSkipsCardsThatAreNotFreshStandaloneWork(t *testing.T) {
@@ -295,11 +387,11 @@ func TestParseUsageReadsClaudeCodeEvent(t *testing.T) {
 
 func TestParseUsageRejectsIncompleteReports(t *testing.T) {
 	for name, line := range map[string]string{
-		"empty":              ``,
-		"another event":      `{"type":"result"}`,
-		"no seven-day":       `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.1}}}}`,
-		"negative":           `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":-1},"seven_day":{"utilization":0.1}}}}`,
-		"percent, not share": `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":60},"seven_day":{"utilization":50}}}}`,
+		"empty":             ``,
+		"another_event":     `{"type":"result"}`,
+		"no_seven_day":      `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.1}}}}`,
+		"negative":          `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":-1},"seven_day":{"utilization":0.1}}}}`,
+		"percent_not_share": `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":60},"seven_day":{"utilization":50}}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if u, err := parseUsage([]byte(line)); err == nil {

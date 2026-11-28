@@ -228,19 +228,28 @@ could move:
    do not count: nothing is running there.
 3. No promotion has been claimed today.
 4. A backlog card qualifies: automation has never issued a command for it or
-   moved it, and it passes the launch gate (not `workflow:manual`, no unmet
+   moved it into or out of Backlog, and it passes the launch gate (not `workflow:manual`, no unmet
    dependency, not a workflow parent or child) and has exactly one in-scope
    `repo:` label. `author-failed` returns cards to Backlog; this rule stops a
    failing card being retried daily. Dragging it to To Do still retries it.
 5. Every session pod's lock is free, after waking the set.
-6. The work account has more than `AUTOPROMOTE_MIN_REMAINING` (0.5) of both
-   its five-hour and seven-day windows left, compared in whole basis points.
+6. The work account has more than `AUTOPROMOTE_MIN_REMAINING` (set in
+   `config.yaml`) of both its five-hour and seven-day windows left, compared
+   in whole basis points.
 
 Waking and probing take minutes, so checks 1 and 2 are read again just before
-the move. The pass then claims the day in the command store's `promote.last`
-key through its compare-and-set, so a second trigger - a manual Job, a second
-replica during a rollout - holds instead of promoting another card. A claim
-whose move then fails still counts; tomorrow is the retry. Kaneo has no
+the move. The pass then claims the day, read at that moment, in the
+`kaneo-promotion` ConfigMap through a resourceVersion-conditional write, so a
+second trigger - a manual Job, a second replica during a rollout - holds
+instead of promoting another card. A claim whose move then fails still counts;
+tomorrow is the retry.
+
+`kaneo-promotion` also holds an `attempted.<task-id>` mark, written before any
+automated move into or out of Backlog. It is a separate ConfigMap from
+`kaneo-commands` for two reasons: every dispatcher version reads the command
+store as commands, so older replicas must never meet these keys; and the
+command store is archived for space, while the marks must outlive that. Never
+archive `kaneo-promotion`; it holds a few dozen bytes per card. Kaneo has no
 conditional writes, so a card dragged in during the final milliseconds can
 still land beside the promoted one; the stage queue runs both in turn.
 
@@ -446,9 +455,10 @@ that command. Moving the card alone does not clear this uncertainty:
 The ConfigMaps are runtime data, not Argo-managed manifests. Their size is
 bounded by Kubernetes' ConfigMap limit; archive finished records deliberately
 before growing this beyond a small board. Never delete unresolved claims or
-revert evidence as routine cleanup. Keep the command or `move.` record of any
-card still in Backlog: daily promotion treats a card with neither as never
-attempted, so dropping them would retry failed cards one per day. Kaneo still lacks conditional writes, so a
+revert evidence as routine cleanup. Archiving is safe for daily promotion,
+whose own marks live in `kaneo-promotion`, except for cards that failed back to
+Backlog before promotion shipped: those are recognised only by their command or
+`move.` record, so keep the records of cards still in Backlog. Kaneo still lacks conditional writes, so a
 manual edit racing the final API read/write remains a limitation.
 
 ## Sequential subtasks

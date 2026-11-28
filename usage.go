@@ -94,8 +94,9 @@ func readUsage(ctx context.Context, pod string, run func(context.Context, string
 	return parseUsage(out.Bytes())
 }
 
-// limitedWriter keeps the first n bytes and fails past them, so a runaway
-// probe ends the exec instead of growing the dispatcher's memory.
+// limitedWriter accepts writes until they would pass n bytes in total, then
+// fails that write, so a runaway probe ends the exec instead of growing the
+// dispatcher's memory.
 type limitedWriter struct {
 	w io.Writer
 	n int

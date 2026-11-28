@@ -102,6 +102,7 @@ type dispatcher struct {
 	wake         waker
 	usage        usageReader
 	minRemaining float64 // share of each Claude window that must remain for a promotion
+	now          func() time.Time
 	client       *http.Client
 
 	// inflight counts work started after a 202 was already sent, which
@@ -147,7 +148,7 @@ func fromEnv() (*dispatcher, error) {
 	if err != nil || minRemaining < 0 || minRemaining >= 1 {
 		return nil, fmt.Errorf("AUTOPROMOTE_MIN_REMAINING must be a fraction in [0, 1)")
 	}
-	exec, wake, usage, workflows, err := newPodClient(envOr("DISPATCH_NS", "claude-pods"))
+	pods, err := newPodClient(envOr("DISPATCH_NS", "claude-pods"))
 	if err != nil {
 		return nil, err
 	}
@@ -167,11 +168,12 @@ func fromEnv() (*dispatcher, error) {
 		ghToken:      os.Getenv("GITHUB_TOKEN"),
 		stale:        stale,
 		unclaimed:    unclaimed,
-		exec:         exec,
-		workflows:    workflows,
-		wake:         wake,
-		usage:        usage,
+		exec:         pods.exec,
+		workflows:    pods.maps,
+		wake:         pods.wake,
+		usage:        pods.usage,
 		minRemaining: minRemaining,
+		now:          time.Now,
 		client:       &http.Client{Timeout: 30 * time.Second},
 	}, nil
 }

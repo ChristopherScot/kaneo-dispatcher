@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,8 +20,9 @@ const backlogColumn = "backlog"
 
 var errPromotionRunning = errors.New("promotion already running")
 
-// promotion is what one pass decided. Exactly one of promoted and held is
-// set; held says why nothing moved, as a human reads it in the log.
+// promotion is what one pass decided. When promote returns no error, exactly
+// one of promoted and held is set; held says why nothing moved, as a human
+// reads it in the log.
 type promotion struct {
 	promoted string
 	held     string
@@ -39,20 +39,31 @@ func (d *dispatcher) promote(ctx context.Context, dryRun bool) (promotion, error
 		return promotion{}, errPromotionRunning
 	}
 	defer d.promoteMu.Unlock()
-	today := time.Now().UTC().Format(time.DateOnly)
 
 	idle, err := d.idleBoards(ctx)
-	if err != nil || idle.held != "" {
-		return promotion{held: idle.held}, err
+	if err != nil {
+		return promotion{}, err
 	}
-	if day, err := lastPromotion(idle.store); err != nil || day == today {
-		return promotion{held: "already promoted today"}, err
+	if idle.held != "" {
+		return promotion{held: idle.held}, nil
 	}
+	promotions, err := d.promotionStore(ctx)
+	if err != nil {
+		return promotion{}, err
+	}
+	last, err := lastPromotion(promotions)
+	if err != nil {
+		return promotion{}, err
+	}
+	if last == d.today() {
+		return promotion{held: "already promoted today"}, nil
+	}
+	tried := func(id string) bool { return automationTouched(idle.store, id) || attempted(promotions, id) }
 
 	var queue []queuedCard
 	for _, b := range idle.backlogs {
 		for _, c := range b.cards {
-			next, err := b.scope.promotionCandidate(ctx, c, idle.store)
+			next, err := b.scope.promotionCandidate(ctx, c, tried)
 			if errors.Is(err, errWorkflowBlocked) {
 				slog.Info("promote skip", "project", b.scope.project, "card", c.name(), "reason", err)
 				continue
@@ -97,13 +108,18 @@ func (d *dispatcher) promote(ctx context.Context, dryRun bool) (promotion, error
 	// Kaneo has no conditional writes, so a drag in the milliseconds left
 	// can still land beside the promoted card; the queue runs both in turn.
 	idle, err = d.idleBoards(ctx)
-	if err != nil || idle.held != "" {
-		return promotion{usage: &usage, held: idle.held}, err
+	if err != nil {
+		return promotion{usage: &usage}, err
+	}
+	if idle.held != "" {
+		return promotion{usage: &usage, held: idle.held}, nil
 	}
 	if dryRun {
 		return promotion{usage: &usage, promoted: next.detail + " [dry-run]"}, nil
 	}
-	if err := d.claimPromotion(ctx, idle.store, today); err != nil {
+	// The day is read again here, not at the start: a pass that began just
+	// before midnight claims the day it moves the card in.
+	if err := d.claimPromotion(ctx, d.today()); err != nil {
 		if errors.Is(err, errAlreadyPromoted) {
 			return promotion{usage: &usage, held: "already promoted today"}, nil
 		}
@@ -187,55 +203,13 @@ func (d *projectDispatcher) idleBacklog(ctx context.Context) (backlog []card, bu
 	return backlog, "", nil
 }
 
-var errAlreadyPromoted = errors.New("already promoted today")
-
-// lastPromotion is the UTC day of the last claimed promotion, or "".
-func lastPromotion(cm *corev1.ConfigMap) (string, error) {
-	raw := cm.Data[promotionKey]
-	if raw == "" {
-		return "", nil
-	}
-	var day string
-	if err := json.Unmarshal([]byte(raw), &day); err != nil {
-		return "", fmt.Errorf("%s: %w", promotionKey, err)
-	}
-	return day, nil
-}
-
-// claimPromotion records today's promotion before the move, through the
-// command store's compare-and-set, so a second trigger the same day - a
-// manual Job, a rollout's second replica - finds the claim and holds. A
-// claim whose move then fails still counts: tomorrow is the retry.
-func (d *dispatcher) claimPromotion(ctx context.Context, cm *corev1.ConfigMap, day string) error {
-	if last, err := lastPromotion(cm); err != nil || last == day {
-		if err == nil {
-			err = errAlreadyPromoted
-		}
-		return err
-	}
-	err := d.saveCommandRecord(ctx, cm, promotionKey, day)
-	if !errors.Is(err, errWorkflowBlocked) {
-		return err
-	}
-	// A blocked save is either a racing claim or a full store. Only the
-	// first is "already promoted"; the second must surface.
-	fresh, readErr := d.commandStore(ctx)
-	if readErr != nil {
-		return errors.Join(err, readErr)
-	}
-	if last, _ := lastPromotion(fresh); last == day {
-		return errAlreadyPromoted
-	}
-	return err
-}
-
 // promotionCandidate returns the card's queue entry, or an
 // errWorkflowBlocked error saying why it is not eligible. Only cards
 // automation has never touched qualify: author-failed returns cards to
 // Backlog, and promoting those would retry a failure every day. A human
 // moving a card to To Do is still the way to retry.
-func (d *projectDispatcher) promotionCandidate(ctx context.Context, c card, store *corev1.ConfigMap) (queuedCard, error) {
-	if automationTouched(store, c.ID) {
+func (d *projectDispatcher) promotionCandidate(ctx context.Context, c card, tried func(id string) bool) (queuedCard, error) {
+	if tried(c.ID) {
 		return queuedCard{}, blocked("automation has worked on it before")
 	}
 	// The same gate a launch passes: manual cards, unmet dependencies and
@@ -260,7 +234,9 @@ func (d *projectDispatcher) promotionCandidate(ctx context.Context, c card, stor
 	}
 	entered, err := work.clock(c)
 	if err != nil {
-		return queuedCard{}, err
+		// A card nothing dates cannot take its place in the queue; it is
+		// skipped rather than stopping every other card's promotion.
+		return queuedCard{}, blocked("%v", err)
 	}
 	// queueVisit is the visit moveTicket checks: zero for a card created
 	// straight into Backlog, exactly as taskWork will read it again.
@@ -272,6 +248,9 @@ func (d *projectDispatcher) promotionCandidate(ctx context.Context, c card, stor
 	detail := fmt.Sprintf("%s: %s (%s, %s): backlog -> %s", d.project, c.name(), repo, label, authorColumn)
 	return queuedCard{scope: d, card: c, column: backlogColumn, repo: repo, enteredAt: entered, priority: priority, detail: detail}, nil
 }
+
+// today is the UTC day promotions are counted in.
+func (d *dispatcher) today() string { return d.now().UTC().Format(time.DateOnly) }
 
 // routedPods is every pod a stage runs in, once each.
 func routedPods() []string {
