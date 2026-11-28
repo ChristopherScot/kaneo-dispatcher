@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"strings"
 	"time"
 
@@ -69,7 +68,7 @@ func (d *dispatcher) issueCommand(ctx context.Context, id, repo, column string, 
 	if err := d.requireRepository(repo); err != nil {
 		return nil, err
 	}
-	if !newTicketFSM(column).Can(strings.TrimPrefix(path.Base(st.script), "stage-") + "-started") {
+	if !newTicketFSM(column).Can(st.name() + "-started") {
 		return nil, fmt.Errorf("stage cannot start in %s", column)
 	}
 	cm, err := d.commandStore(ctx)
@@ -95,7 +94,7 @@ func (d *dispatcher) issueCommand(ctx context.Context, id, repo, column string, 
 			return nil, errWorkStarted
 		}
 	}
-	command := &workerCommand{ID: rand.Text(), Repo: repo, Stage: strings.TrimPrefix(path.Base(st.script), "stage-"), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
+	command := &workerCommand{ID: rand.Text(), Repo: repo, Stage: st.name(), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
 	command.Prompt, err = d.snapshotPrompt(ctx, id, repo, command.Stage)
 	if err != nil {
 		return nil, err
@@ -477,7 +476,7 @@ func (d *dispatcher) commandWork(ctx context.Context, id string, st stage, work 
 	if err != nil {
 		return work, err
 	}
-	if command != nil && command.Phase == "running" && command.Stage == strings.TrimPrefix(path.Base(st.script), "stage-") && command.Visit.Equal(work.enteredAt) && command.StartedAt.After(work.startedAt) {
+	if command != nil && command.Phase == "running" && command.Stage == st.name() && command.Visit.Equal(work.enteredAt) && command.StartedAt.After(work.startedAt) {
 		work.startedAt = command.StartedAt
 	}
 	return work, nil

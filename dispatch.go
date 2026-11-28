@@ -32,6 +32,9 @@ type stage struct {
 // pod is the session pod this stage runs in.
 func (s stage) pod() string { return sessionSet + "-" + strconv.Itoa(s.ordinal) }
 
+// name is the stage as commands record it: stage-author is "author".
+func (s stage) name() string { return strings.TrimPrefix(path.Base(s.script), "stage-") }
+
 // authorColumn is the column the author stage starts from. Named because
 // the sweep hands stranded cards back to this route by key.
 const authorColumn = "to-do"
@@ -94,8 +97,11 @@ type dispatcher struct {
 	workflows    typedcorev1.ConfigMapInterface
 	kaneoLimit   kaneoCooldown
 	sweepMu      sync.Mutex // prevent overlapping asynchronous sweeps
+	promoteMu    sync.Mutex // prevent overlapping promotions; separate so a sweep cannot cost the day's promotion
 	exec         execer
 	wake         waker
+	usage        usageReader
+	minRemaining float64 // share of each Claude window that must remain for a promotion
 	client       *http.Client
 
 	// inflight counts work started after a 202 was already sent, which
@@ -134,7 +140,11 @@ func fromEnv() (*dispatcher, error) {
 	if err != nil || unclaimed <= 0 {
 		return nil, fmt.Errorf("RECONCILE_UNCLAIMED must be a positive duration")
 	}
-	exec, wake, workflows, err := newPodClient(envOr("DISPATCH_NS", "claude-pods"))
+	minRemaining, err := strconv.ParseFloat(envOr("AUTOPROMOTE_MIN_REMAINING", "0.5"), 64)
+	if err != nil || minRemaining < 0 || minRemaining >= 1 {
+		return nil, fmt.Errorf("AUTOPROMOTE_MIN_REMAINING must be a fraction in [0, 1)")
+	}
+	exec, wake, usage, workflows, err := newPodClient(envOr("DISPATCH_NS", "claude-pods"))
 	if err != nil {
 		return nil, err
 	}
@@ -151,13 +161,15 @@ func fromEnv() (*dispatcher, error) {
 		secret:       []byte(secret),
 		// Legacy standalone webhooks can launch without GitHub access.
 		// Workflow dependency/completion gates fail closed if it is unavailable.
-		ghToken:   os.Getenv("GITHUB_TOKEN"),
-		stale:     stale,
-		unclaimed: unclaimed,
-		exec:      exec,
-		workflows: workflows,
-		wake:      wake,
-		client:    &http.Client{Timeout: 30 * time.Second},
+		ghToken:      os.Getenv("GITHUB_TOKEN"),
+		stale:        stale,
+		unclaimed:    unclaimed,
+		exec:         exec,
+		workflows:    workflows,
+		wake:         wake,
+		usage:        usage,
+		minRemaining: minRemaining,
+		client:       &http.Client{Timeout: 30 * time.Second},
 	}, nil
 }
 

@@ -1,4 +1,5 @@
 digraph fsm {
+    "backlog" -> "to-do" [ label = "backlog-promoted" ];
     "backlog" -> "to-do" [ label = "child-queued" ];
     "in-progress" -> "needs-human-review" [ label = "author-blocked" ];
     "in-progress" -> "backlog" [ label = "author-failed" ];

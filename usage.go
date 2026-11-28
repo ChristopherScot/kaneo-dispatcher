@@ -1,0 +1,102 @@
+package main
+
+// The work account's Claude usage, read through a session pod.
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+)
+
+// usageProbe is the shell the usage exec runs. See usage.sh.
+//
+//go:embed usage.sh
+var usageProbe string
+
+// usageReader reports the work account's usage as seen from one pod.
+type usageReader func(ctx context.Context, pod string) (claudeUsage, error)
+
+// usageWindow is one rolling limit. Utilization is the share used, 0-1.
+type usageWindow struct {
+	Utilization float64 `json:"utilization"`
+	ResetsAt    int64   `json:"resetsAt"`
+}
+
+// claudeUsage is the two windows a promotion is gated on.
+type claudeUsage struct {
+	FiveHour usageWindow
+	SevenDay usageWindow
+}
+
+// allows is true when both windows have more than minRemaining left.
+func (u claudeUsage) allows(minRemaining float64) bool {
+	return 1-u.FiveHour.Utilization > minRemaining && 1-u.SevenDay.Utilization > minRemaining
+}
+
+// parseUsage reads Claude Code's rate_limit_event line. A missing window is
+// an error, never zero usage: the promotion gate must fail closed.
+func parseUsage(line []byte) (claudeUsage, error) {
+	var event struct {
+		Type string `json:"type"`
+		Info struct {
+			Windows struct {
+				FiveHour *usageWindow `json:"five_hour"`
+				SevenDay *usageWindow `json:"seven_day"`
+			} `json:"unifiedWindows"`
+		} `json:"rate_limit_info"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(line), &event); err != nil {
+		return claudeUsage{}, fmt.Errorf("usage report: %w", err)
+	}
+	if event.Type != "rate_limit_event" {
+		return claudeUsage{}, fmt.Errorf("usage report is a %q event", event.Type)
+	}
+	w := event.Info.Windows
+	if w.FiveHour == nil || w.SevenDay == nil {
+		return claudeUsage{}, errors.New("usage report is missing the five_hour or seven_day window")
+	}
+	for _, u := range []float64{w.FiveHour.Utilization, w.SevenDay.Utilization} {
+		if u < 0 || u != u {
+			return claudeUsage{}, fmt.Errorf("usage report has utilization %v", u)
+		}
+	}
+	return claudeUsage{FiveHour: *w.FiveHour, SevenDay: *w.SevenDay}, nil
+}
+
+// maxUsageOutput bounds what the probe may write back: one JSON line.
+const maxUsageOutput = 64 << 10
+
+// readUsage runs the probe in pod through run and parses its output.
+func readUsage(ctx context.Context, pod string, run func(context.Context, string, []string, io.Writer) (int, error)) (claudeUsage, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	var out bytes.Buffer
+	rc, err := run(ctx, pod, []string{"sh", "-c", usageProbe}, &limitedWriter{w: &out, n: maxUsageOutput})
+	if err != nil {
+		return claudeUsage{}, fmt.Errorf("usage probe in %s: %w", pod, err)
+	}
+	if rc != 0 {
+		return claudeUsage{}, fmt.Errorf("usage probe in %s exited %d", pod, rc)
+	}
+	return parseUsage(out.Bytes())
+}
+
+// limitedWriter keeps the first n bytes and fails past them, so a runaway
+// probe ends the exec instead of growing the dispatcher's memory.
+type limitedWriter struct {
+	w io.Writer
+	n int
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if len(p) > l.n {
+		return 0, errors.New("usage probe output over limit")
+	}
+	l.n -= len(p)
+	return l.w.Write(p)
+}
