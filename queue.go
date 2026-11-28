@@ -10,6 +10,7 @@ import (
 )
 
 type queuedCard struct {
+	scope     *projectDispatcher
 	card      card
 	column    string
 	stage     stage

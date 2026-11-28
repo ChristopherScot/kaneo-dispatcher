@@ -81,9 +81,9 @@ type waker func(ctx context.Context) error
 // the Secret behind them changes, so a rotated credential reaches a
 // running pod by replacing it.
 type dispatcher struct {
-	owner        string // GitHub owner allowed for all worker stages
-	branchPrefix string // a stage branches from the task id; the sweep looks it up
-	project      string // the Kaneo project the sweep reads
+	owner        string          // GitHub owner allowed for all worker stages
+	branchPrefix string          // a stage branches from the task id; the sweep looks it up
+	projects     []projectConfig // allowlist for new work
 	kaneoURL     string
 	githubURL    string
 	apiKey       string // Kaneo: reads a card's labels, and the board
@@ -122,9 +122,12 @@ func fromEnv() (*dispatcher, error) {
 	}
 	secret := need("KANEO_WEBHOOK_SECRET")
 	apiKey := need("KANEO_API_KEY")
-	project := need("KANEO_PROJECT_ID")
+	projects, projectErr := parseProjects(os.Getenv("KANEO_PROJECTS"), os.Getenv("KANEO_PROJECT_ID"))
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("%s not set; see config.yaml", strings.Join(missing, ", "))
+	}
+	if projectErr != nil {
+		return nil, projectErr
 	}
 	stale, err := time.ParseDuration(envOr("RECONCILE_STALE", "4h"))
 	if err != nil || stale <= 0 {
@@ -144,7 +147,7 @@ func fromEnv() (*dispatcher, error) {
 		// the scripts.
 		owner:        envOr("NIGHTLY_OWNER", "ChristopherScot"),
 		branchPrefix: envOr("KANEO_BRANCH_PREFIX", "fix/"),
-		project:      project,
+		projects:     projects,
 		kaneoURL:     envOr("KANEO_API_URL", "http://kaneo.kaneo.svc.cluster.local:5173"),
 		githubURL:    envOr("GITHUB_API_URL", "https://api.github.com"),
 		apiKey:       apiKey,
@@ -263,7 +266,7 @@ var (
 )
 
 // runStage wakes the pods, rechecks the card and waits for worker acceptance.
-func (d *dispatcher) runStage(ctx context.Context, repo string, st stage, c card, column string) error {
+func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage, c card, column string) error {
 	if err := d.requireRepository(repo); err != nil {
 		return err
 	}
@@ -317,7 +320,7 @@ func (d *dispatcher) runStage(ctx context.Context, repo string, st stage, c card
 	if err != nil {
 		return err
 	}
-	slog.Info("start", "task", c.name(), "repo", repo, "pod", pod, "script", path.Base(st.script))
+	slog.Info("start", "project", d.project, "task", c.name(), "repo", repo, "pod", pod, "script", path.Base(st.script))
 	// The worker acknowledges its lock before continuing detached.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -336,7 +339,7 @@ func (d *dispatcher) runStage(ctx context.Context, repo string, st stage, c card
 	}
 	// "launched", not "finished": the run is detached and outlives this.
 	// The log in the pod and the card are where the outcome lives.
-	slog.Info("launched", "task", c.name(), "repo", repo, "rc", rc)
+	slog.Info("launched", "project", d.project, "task", c.name(), "repo", repo, "rc", rc)
 	return nil
 }
 

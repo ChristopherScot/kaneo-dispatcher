@@ -64,10 +64,9 @@ func sweeps(column string) (stage, bool) {
 	return st, ok
 }
 
-// reconcile is one sweep over the columns that dispatch, plus the one
-// the author strands cards in. The error is a board that could not be
-// read at all; everything per card lands in the sweep's errors instead,
-// so one bad card does not hide the rest.
+// reconcile scans configured projects under one lock, then schedules globally.
+// Project-local eligibility failures do not block another project's candidates;
+// the shared command store and physical pod locks still arbitrate every launch.
 func (d *dispatcher) reconcile(ctx context.Context, dryRun bool) (sweep, error) {
 	if !d.sweepMu.TryLock() {
 		return sweep{}, errSweepRunning
@@ -75,64 +74,95 @@ func (d *dispatcher) reconcile(ctx context.Context, dryRun bool) (sweep, error) 
 	defer d.sweepMu.Unlock()
 	var out sweep
 	var queue []queuedCard
-	blockedStages := map[int]bool{}
+	for _, config := range d.projects {
+		scope, err := d.projectScope(config)
+		if err != nil {
+			return out, err
+		}
+		if err := scope.collect(ctx, dryRun, &out, &queue); err != nil {
+			out.errors = append(out.errors, scope.project+": "+err.Error())
+		}
+	}
+	slices.SortFunc(queue, compareQueuedCards)
+	attemptedStages := map[int]bool{}
+	for _, next := range queue {
+		if attemptedStages[next.stage.ordinal] {
+			continue
+		}
+		detail := next.scope.project + ": " + next.detail
+		name := next.scope.project + ": " + next.card.name()
+		if dryRun {
+			attemptedStages[next.stage.ordinal] = true
+			out.redispatched = append(out.redispatched, detail+" [dry-run]")
+			continue
+		}
+		slog.Info("reconcile: stuck card, re-dispatching", "project", next.scope.project, "task", next.card.name(), "column", next.column, "priority", next.card.Priority)
+		err := next.scope.runStage(ctx, next.repo, next.stage, next.card, next.column)
+		if errors.Is(err, errCardChanged) || errors.Is(err, errWorkflowBlocked) {
+			out.skipped = append(out.skipped, name+": "+err.Error())
+			continue
+		}
+		// A launch, occupied worker or uncertain shared operation consumes this slot.
+		attemptedStages[next.stage.ordinal] = true
+		if err != nil {
+			if errors.Is(err, errPodBusy) || errors.Is(err, errWorkStarted) {
+				out.skipped = append(out.skipped, name+": "+err.Error())
+			} else {
+				out.errors = append(out.errors, name+": "+err.Error())
+			}
+			continue
+		}
+		out.redispatched = append(out.redispatched, detail)
+	}
+	return out, nil
+}
+
+func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep, queue *[]queuedCard) error {
 	var b board
 	if err := d.kaneo(ctx, "/task/tasks/"+url.PathEscape(d.project), &b); err != nil {
-		return out, err
+		return err
 	}
-	if b.Data.Columns == nil {
-		return out, fmt.Errorf("board response is missing data.columns")
+	if err := d.flow.validateBoard(b); err != nil {
+		return err
 	}
+	var candidates []queuedCard
+	blockedStages := map[int]bool{}
 	for _, col := range b.Data.Columns {
-		if _, ok := sweeps(col.Slug); !ok && col.Slug != "needs-human-review" {
-			continue // inert column: nothing was ever owed here
+		if _, ok := d.flow.sweep(col.Slug); !ok && col.Slug != "needs-human-review" {
+			continue
 		}
 		for _, c := range col.Tasks {
 			out.checked++
-			result, err := d.reconcileCard(ctx, col.Slug, c, dryRun, b, &queue)
+			result, err := d.reconcileCard(ctx, col.Slug, c, dryRun, b, &candidates)
 			if err != nil {
+				detail := d.project + ": " + c.name() + ": " + err.Error()
 				if errors.Is(err, errWorkflowBlocked) {
-					out.skipped = append(out.skipped, c.name()+": "+err.Error())
+					out.skipped = append(out.skipped, detail)
 				} else {
-					out.errors = append(out.errors, c.name()+": "+err.Error())
-					if st, ok := sweeps(col.Slug); ok {
+					out.errors = append(out.errors, detail)
+					if st, ok := d.flow.sweep(col.Slug); ok {
 						blockedStages[st.ordinal] = true
 					}
 				}
 				continue
 			}
+			detail := d.project + ": " + result.detail
 			switch result.outcome {
 			case completed:
-				out.completed = append(out.completed, result.detail)
+				out.completed = append(out.completed, detail)
 			case redispatched:
-				out.redispatched = append(out.redispatched, result.detail)
+				out.redispatched = append(out.redispatched, detail)
 			case skipped:
-				out.skipped = append(out.skipped, result.detail)
+				out.skipped = append(out.skipped, detail)
 			}
 		}
 	}
-	slices.SortFunc(queue, compareQueuedCards)
-	for _, next := range queue {
-		if blockedStages[next.stage.ordinal] {
-			continue
+	for _, next := range candidates {
+		if !blockedStages[next.stage.ordinal] {
+			*queue = append(*queue, next)
 		}
-		blockedStages[next.stage.ordinal] = true
-		if dryRun {
-			out.redispatched = append(out.redispatched, next.detail+" [dry-run]")
-			continue
-		}
-		slog.Info("reconcile: stuck card, re-dispatching", "task", next.card.name(), "column", next.column, "priority", next.card.Priority)
-		if err := d.runStage(ctx, next.repo, next.stage, next.card, next.column); err != nil {
-			if errors.Is(err, errPodBusy) || errors.Is(err, errCardChanged) || errors.Is(err, errWorkStarted) || errors.Is(err, errWorkflowBlocked) {
-				out.skipped = append(out.skipped, next.card.name()+": "+err.Error())
-			} else {
-				out.errors = append(out.errors, next.card.name()+": "+err.Error())
-			}
-			continue
-		}
-		out.redispatched = append(out.redispatched, next.detail)
 	}
-	return out, nil
+	return nil
 }
 
 // reconcileCard decides one card in a swept column: leave it, say why it
@@ -140,7 +170,7 @@ func (d *dispatcher) reconcile(ctx context.Context, dryRun bool) (sweep, error) 
 // find out lands in errors, never in silence: an error here must not
 // read as "nothing to do", because a card nobody can see is the failure
 // this sweep exists for.
-func (d *dispatcher) reconcileCard(ctx context.Context, column string, c card, dryRun bool, b board, queue *[]queuedCard) (cardResult, error) {
+func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c card, dryRun bool, b board, queue *[]queuedCard) (cardResult, error) {
 	children, isParent, err := d.parentChildren(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
@@ -155,10 +185,10 @@ func (d *dispatcher) reconcileCard(ctx context.Context, column string, c card, d
 	if manual {
 		return cardResult{skipped, c.name() + ": manual completion required"}, nil
 	}
-	st, _ := sweeps(column)
+	st, _ := d.flow.sweep(column)
 
 	if column == "needs-human-review" {
-		st = routes[authorColumn]
+		st = d.flow.routes()[authorColumn]
 	}
 
 	repo, ok, err := d.repoForTask(ctx, c.ID)
@@ -244,7 +274,7 @@ func (d *dispatcher) reconcileCard(ctx context.Context, column string, c card, d
 		return cardResult{}, err
 	}
 	c.queueVisit = &work.enteredAt
-	*queue = append(*queue, queuedCard{card: c, column: column, stage: st, repo: repo, enteredAt: enteredAt, priority: priority, detail: line})
+	*queue = append(*queue, queuedCard{scope: d, card: c, column: column, stage: st, repo: repo, enteredAt: enteredAt, priority: priority, detail: line})
 	return cardResult{}, nil
 }
 
@@ -373,7 +403,7 @@ func (d *dispatcher) taskPullRequest(ctx context.Context, repo, id string) (*pul
 // Kaneo requires a full task PUT. Re-read first, preserve its fields, strip
 // nulls as required by the API, and verify the result. There is no conditional
 // update support, so a concurrent edit between GET and PUT remains possible.
-func (d *dispatcher) completeMergedTask(ctx context.Context, id, column string, b board, dry bool) (bool, error) {
+func (d *projectDispatcher) completeMergedTask(ctx context.Context, id, column string, b board, dry bool) (bool, error) {
 	done := 0
 	for _, col := range b.Data.Columns {
 		if col.Slug == "done" {
