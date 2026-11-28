@@ -3,11 +3,14 @@ digraph fsm {
     "issued" -> "starting" [ label = "start" ];
     "reporting" -> "finished" [ label = "reported" ];
     "running" -> "reporting" [ label = "report" ];
+    "running" -> "yielding" [ label = "yield" ];
     "starting" -> "running" [ label = "started" ];
+    "yielding" -> "finished" [ label = "yield-applied" ];
 
     "finished";
     "issued" [color = "red"];
     "reporting";
     "running";
     "starting";
+    "yielding";
 }

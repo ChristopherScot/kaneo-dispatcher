@@ -23,6 +23,7 @@ const (
 // from durable state. Callbacks never perform persistence or external writes.
 func newWorkflowFSM(initial workflowPhase) *fsm.FSM {
 	return fsm.NewFSM(string(initial), fsm.Events{
+		{Name: "child-yielded", Src: []string{string(readyChild), string(awaitingChild)}, Dst: string(readyChild)},
 		{Name: activateChildEvent, Src: []string{string(readyChild)}, Dst: string(awaitingChild)},
 		{Name: advanceChildEvent, Src: []string{string(readyChild), string(awaitingChild)}, Dst: string(readyChild)},
 		{Name: finishChildrenEvent, Src: []string{string(readyChild), string(awaitingChild)}, Dst: string(childrenComplete)},

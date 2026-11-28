@@ -21,23 +21,25 @@ import (
 const commandMap = "kaneo-commands"
 
 type workerCommand struct {
-	ReviewProfile       string         `json:"reviewProfile,omitempty"`
-	ReviewProfileDigest string         `json:"reviewProfileDigest,omitempty"`
-	Project             string         `json:"project,omitempty"`
-	Flow                string         `json:"flow,omitempty"`
-	FlowVersion         int            `json:"flowVersion,omitempty"`
-	Prompt              *commandPrompt `json:"prompt,omitempty"`
-	MergePR             int            `json:"mergePR,omitempty"`
-	MergeSHA            string         `json:"mergeSHA,omitempty"`
-	ID                  string         `json:"id"`
-	Repo                string         `json:"repo"`
-	Stage               string         `json:"stage"`
-	Phase               string         `json:"phase"`
-	Column              string         `json:"column"`
-	Visit               time.Time      `json:"visit"`
-	IssuedAt            time.Time      `json:"issuedAt"`
-	StartedAt           time.Time      `json:"startedAt"`
-	Outcome             string         `json:"outcome,omitempty"`
+	ResumeDependency    string             `json:"resumeDependency,omitempty"`
+	Handoff             *dependencyHandoff `json:"handoff,omitempty"`
+	ReviewProfile       string             `json:"reviewProfile,omitempty"`
+	ReviewProfileDigest string             `json:"reviewProfileDigest,omitempty"`
+	Project             string             `json:"project,omitempty"`
+	Flow                string             `json:"flow,omitempty"`
+	FlowVersion         int                `json:"flowVersion,omitempty"`
+	Prompt              *commandPrompt     `json:"prompt,omitempty"`
+	MergePR             int                `json:"mergePR,omitempty"`
+	MergeSHA            string             `json:"mergeSHA,omitempty"`
+	ID                  string             `json:"id"`
+	Repo                string             `json:"repo"`
+	Stage               string             `json:"stage"`
+	Phase               string             `json:"phase"`
+	Column              string             `json:"column"`
+	Visit               time.Time          `json:"visit"`
+	IssuedAt            time.Time          `json:"issuedAt"`
+	StartedAt           time.Time          `json:"startedAt"`
+	Outcome             string             `json:"outcome,omitempty"`
 }
 
 func (d *dispatcher) commandStore(ctx context.Context) (*corev1.ConfigMap, error) {
@@ -119,7 +121,7 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 	if old != nil && old.MergePR > 0 && old.Outcome != "merge-succeeded" && old.Outcome != "merge-reverted" {
 		return nil, blocked("merge command requires verification or explicit recovery")
 	}
-	if old != nil && (old.Phase == "starting" || old.Phase == "reporting") {
+	if old != nil && (old.Phase == dependencyPending || old.Phase == "starting" || old.Phase == "reporting") {
 		return nil, blocked("command outcome uncertain; inspect and recover %s", id)
 	}
 	if old != nil && old.Phase != "finished" && old.Column == column && old.Visit.Equal(work.enteredAt) {
@@ -132,7 +134,14 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 		}
 	}
 	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Stage: st.name(), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
-	command.Prompt, err = d.snapshotPrompt(ctx, id, repo, command.Stage)
+	if command.Stage == "author" && old != nil && old.Visit.Equal(work.enteredAt) {
+		if old.Phase == "finished" && old.Handoff != nil && old.Outcome == old.Stage+"-dependency" {
+			command.ResumeDependency = old.Handoff.Request.Task
+		} else if old.Outcome == "" || old.Outcome == "launch-rejected" {
+			command.ResumeDependency = old.ResumeDependency
+		}
+	}
+	command.Prompt, err = d.flow.snapshotPrompt(ctx, d, id, repo, command.Stage, command.ResumeDependency)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +312,7 @@ func (d *dispatcher) workerEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"version": 1, "task": report.Task, "command": report.Command, "event": report.Event, "accepted": true})
-	if strings.HasSuffix(report.Event, "-succeeded") || strings.HasSuffix(report.Event, "-failed") || report.Event == "merge-reverted" {
+	if strings.HasSuffix(report.Event, "-dependency") || strings.HasSuffix(report.Event, "-succeeded") || strings.HasSuffix(report.Event, "-failed") || report.Event == "merge-reverted" {
 		// A status webhook may have arrived while the command was reporting.
 		// Once its acknowledgment is durable, explicitly deliver the handoff.
 		d.detach(r, func(ctx context.Context) { d.runSweep(ctx, false) })
@@ -331,7 +340,7 @@ func (d *dispatcher) acceptReport(ctx context.Context, report workerReport) erro
 			return err
 		}
 		err = scope.acceptReportAttempt(ctx, report, cm, command, legacy)
-		if !errors.Is(err, errKaneoObservationChanged) {
+		if !errors.Is(err, errKaneoObservationChanged) && !apierrors.IsConflict(err) {
 			return err
 		}
 	}
@@ -345,6 +354,9 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 		if err := d.saveCommandRecord(ctx, cm, report.Task, command); err != nil {
 			return err
 		}
+	}
+	if command.Handoff != nil && report.Event == command.Stage+"-dependency" && report.Dependency != nil && command.Handoff.Request == *report.Dependency {
+		return nil // receipt survived an interrupted acknowledgment
 	}
 	if report.Event != "note" && report.Event != "link" && !strings.HasPrefix(report.Event, command.Stage+"-") {
 		return blocked("event does not belong to commanded stage")
@@ -374,13 +386,16 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	}
 	// Recording an actual compensation must not depend on a subsequently
 	// edited parent plan. Other outcomes must still pass the live plan.
-	if report.Event != "merge-reverted" && report.Event != "merge-authorize-revert" && report.Event != "note" && report.Event != "link" {
+	if report.Event != command.Stage+"-dependency" && report.Event != "merge-reverted" && report.Event != "merge-authorize-revert" && report.Event != "note" && report.Event != "link" {
 		if err := d.workflowGate(ctx, report.Task); err != nil {
 			return err
 		}
 	}
 	if _, current := d.kaneoLimit.state(); current != generation {
 		return errKaneoObservationChanged
+	}
+	if report.Event == command.Stage+"-dependency" {
+		return d.acceptDependency(ctx, cm, command, report)
 	}
 	switch report.Event {
 	case "note", "link":

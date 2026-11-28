@@ -49,6 +49,9 @@ func (r *runner) merge(ctx context.Context) error {
 	if err := r.verifyHead(ctx); err != nil {
 		return errors.Join(err, r.block(ctx, "The review checkout changed; its verdict was refused."))
 	}
+	if handled, err := r.reportDependency(ctx); handled {
+		return err
+	}
 	decision, err := mergeVerdict(text)
 	if err != nil {
 		return err

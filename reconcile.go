@@ -118,6 +118,11 @@ func (d *dispatcher) reconcile(ctx context.Context, dryRun bool) (sweep, error) 
 }
 
 func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep, queue *[]queuedCard) error {
+	if !dryRun {
+		if err := d.recoverDependencies(ctx, out); err != nil {
+			return err
+		}
+	}
 	var b board
 	if err := d.kaneo(ctx, "/task/tasks/"+url.PathEscape(d.project), &b); err != nil {
 		return err
@@ -206,6 +211,9 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 		return cardResult{}, err
 	}
 	if pr != nil {
+		if err := d.readWorkflow().requireYieldedDependency(ctx, c.ID); err != nil {
+			return cardResult{}, err
+		}
 		verified, err := d.mergeVerified(ctx, c.ID, pr.Number)
 		if err != nil {
 			return cardResult{}, err
@@ -272,8 +280,9 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 const workStartedPrefix = "Work started: "
 
 type workState struct {
-	enteredAt time.Time
-	startedAt time.Time
+	enteredAt     time.Time
+	previousVisit time.Time
+	startedAt     time.Time
 	// destinations is every column the card was ever moved into, from
 	// Kaneo's own history: Kaneo returns a task's full feed when no limit is
 	// asked for, and none is. "" stands for a move whose destination Kaneo
@@ -333,7 +342,10 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 			return workState{}, fmt.Errorf("activity of %s: createdAt %q: %w", id, a.CreatedAt, err)
 		}
 		if moved && at.After(work.enteredAt) {
+			work.previousVisit = work.enteredAt
 			work.enteredAt = at
+		} else if moved && at.Before(work.enteredAt) && at.After(work.previousVisit) {
+			work.previousVisit = at
 		}
 		if moved {
 			destination := ""

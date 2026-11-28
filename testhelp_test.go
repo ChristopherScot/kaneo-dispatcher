@@ -138,6 +138,14 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.hits++
 	w.Header().Set("Content-Type", "application/json")
 	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/api/task-relation":
+		var rel taskRelation
+		if err := json.NewDecoder(r.Body).Decode(&rel); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		s.relations = append(s.relations, rel)
+		_ = json.NewEncoder(w).Encode(rel)
 	case strings.HasPrefix(r.URL.Path, "/api/task-relation/"):
 		id := strings.TrimPrefix(r.URL.Path, "/api/task-relation/")
 		rels := []taskRelation{}
