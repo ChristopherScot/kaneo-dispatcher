@@ -63,6 +63,9 @@ after the command's stage, repository, dependencies and column visit are checked
   FSM (`issued → finished`) and releases the reservation. Missing acknowledgments
   retain it, including if the card is moved meanwhile, until the retry timeout.
 - A running command gets `RECONCILE_STALE` (4h) before replacement is eligible.
+- Author execution (including resume and rework) has a three-hour budget,
+  leaving time for checkpointing and reporting before that recovery window.
+  Test and merge-review execution retain their 45- and 30-minute budgets.
 - Moving a card invalidates the old command's visit, even when it returns to the
   same column. A replacement command invalidates the previous command ID.
 - Transitional claims and uncertain GitHub merges require explicit recovery;
