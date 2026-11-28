@@ -81,22 +81,23 @@ type waker func(ctx context.Context) error
 // the Secret behind them changes, so a rotated credential reaches a
 // running pod by replacing it.
 type dispatcher struct {
-	owner        string          // GitHub owner allowed for all worker stages
-	branchPrefix string          // a stage branches from the task id; the sweep looks it up
-	projects     []projectConfig // allowlist for new work
-	kaneoURL     string
-	githubURL    string
-	apiKey       string // Kaneo: reads a card's labels, and the board
-	secret       []byte // the HMAC key Kaneo signs deliveries with
-	ghToken      string
-	stale        time.Duration // grace period after a worker starts
-	unclaimed    time.Duration // retry delay when no worker has started
-	workflows    typedcorev1.ConfigMapInterface
-	kaneoLimit   kaneoCooldown
-	sweepMu      sync.Mutex // prevent overlapping asynchronous sweeps
-	exec         execer
-	wake         waker
-	client       *http.Client
+	owner          string                   // GitHub owner allowed for all worker stages
+	branchPrefix   string                   // a stage branches from the task id; the sweep looks it up
+	projects       []projectConfig          // allowlist for new work
+	reviewProfiles map[string]reviewProfile // immutable after startup
+	kaneoURL       string
+	githubURL      string
+	apiKey         string // Kaneo: reads a card's labels, and the board
+	secret         []byte // the HMAC key Kaneo signs deliveries with
+	ghToken        string
+	stale          time.Duration // grace period after a worker starts
+	unclaimed      time.Duration // retry delay when no worker has started
+	workflows      typedcorev1.ConfigMapInterface
+	kaneoLimit     kaneoCooldown
+	sweepMu        sync.Mutex // prevent overlapping asynchronous sweeps
+	exec           execer
+	wake           waker
+	client         *http.Client
 
 	// inflight counts work started after a 202 was already sent, which
 	// is everything that talks to Kaneo, GitHub or a pod. main drains it
@@ -129,6 +130,13 @@ func fromEnv() (*dispatcher, error) {
 	if projectErr != nil {
 		return nil, projectErr
 	}
+	profiles, err := loadReviewProfiles(reviewProfileFiles)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateProjectProfiles(projects, profiles); err != nil {
+		return nil, err
+	}
 	stale, err := time.ParseDuration(envOr("RECONCILE_STALE", "4h"))
 	if err != nil || stale <= 0 {
 		return nil, fmt.Errorf("RECONCILE_STALE must be a positive duration")
@@ -145,13 +153,14 @@ func fromEnv() (*dispatcher, error) {
 		// Same defaults and same variables as pod-common.sh, so a short
 		// repo: label and a branch name resolve the same way here as in
 		// the scripts.
-		owner:        envOr("NIGHTLY_OWNER", "ChristopherScot"),
-		branchPrefix: envOr("KANEO_BRANCH_PREFIX", "fix/"),
-		projects:     projects,
-		kaneoURL:     envOr("KANEO_API_URL", "http://kaneo.kaneo.svc.cluster.local:5173"),
-		githubURL:    envOr("GITHUB_API_URL", "https://api.github.com"),
-		apiKey:       apiKey,
-		secret:       []byte(secret),
+		owner:          envOr("NIGHTLY_OWNER", "ChristopherScot"),
+		branchPrefix:   envOr("KANEO_BRANCH_PREFIX", "fix/"),
+		projects:       projects,
+		reviewProfiles: profiles,
+		kaneoURL:       envOr("KANEO_API_URL", "http://kaneo.kaneo.svc.cluster.local:5173"),
+		githubURL:      envOr("GITHUB_API_URL", "https://api.github.com"),
+		apiKey:         apiKey,
+		secret:         []byte(secret),
 		// Legacy standalone webhooks can launch without GitHub access.
 		// Workflow dependency/completion gates fail closed if it is unavailable.
 		ghToken:   os.Getenv("GITHUB_TOKEN"),

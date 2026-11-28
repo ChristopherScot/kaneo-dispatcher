@@ -11,8 +11,9 @@ import (
 // Project configuration is immutable after startup. The list controls new work;
 // persisted commands retain their own project and flow when a project is removed.
 type projectConfig struct {
-	ID   string `json:"id"`
-	Flow string `json:"flow,omitempty"`
+	ID            string `json:"id"`
+	Flow          string `json:"flow,omitempty"`
+	ReviewProfile string `json:"reviewProfile,omitempty"`
 }
 
 func parseProjects(list, legacy string) ([]projectConfig, error) {
@@ -48,6 +49,9 @@ func parseProjects(list, legacy string) ([]projectConfig, error) {
 			return nil, fmt.Errorf("duplicate project %q", p.ID)
 		}
 		seen[p.ID] = true
+		if p.ReviewProfile == "" {
+			p.ReviewProfile = generalReviewProfile
+		}
 		if p.Flow == "" {
 			p.Flow = "default"
 		}
@@ -64,6 +68,7 @@ type projectDispatcher struct {
 	*dispatcher
 	project string
 	flow    dispatchFlow
+	review  reviewProfile
 }
 
 func (d *dispatcher) projectScope(p projectConfig) (*projectDispatcher, error) {
@@ -74,7 +79,11 @@ func (d *dispatcher) projectScope(p projectConfig) (*projectDispatcher, error) {
 	if p.ID == "" {
 		return nil, fmt.Errorf("project ID is empty")
 	}
-	return &projectDispatcher{dispatcher: d, project: p.ID, flow: flow}, nil
+	profile, err := selectReviewProfile(d.reviewProfiles, p.ReviewProfile)
+	if err != nil {
+		return nil, fmt.Errorf("project %q: %w", p.ID, err)
+	}
+	return &projectDispatcher{dispatcher: d, project: p.ID, flow: flow, review: profile}, nil
 }
 
 // commandScope authenticates the stored execution identity. It deliberately does

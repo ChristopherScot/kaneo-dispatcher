@@ -9,9 +9,13 @@ judge the diff on its own merits.
 4. Where a regression test is warranted, verify it fails without the fix.
    Reject ineffective coverage, but do not demand low-value or
    implementation-mirroring tests for every change.
-5. Invoke each of these subagents on the diff: go-idioms-reviewer,
-   100-go-mistakes-reviewer, pragmatic-programmer-reviewer,
-   philosophy-of-software-design-reviewer. (Non-Go repo: the latter two.)
+5. {{review_panel}}
+   Each selected specialist must read its full original charter and the reference
+   material required for its findings. Its assignment supplements that charter.
+   Wait for every selected reviewer and assess all findings. Do not silently
+   skip or substitute a required reviewer. If a reviewer or its required
+   references are unavailable, or its review does not complete, return NO-MERGE
+   and explain which review could not be completed.
 6. Reject over-engineering as firmly as under-engineering: needless
    interfaces, premature abstraction, indirection the ticket did not call
    for. DRY and orthogonal, not clever.
