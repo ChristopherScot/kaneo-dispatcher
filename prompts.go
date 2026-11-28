@@ -143,9 +143,18 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		}
 		instructions = string(raw)
 	}
+	if mode == "review" {
+		if d.review.name == "" || d.review.panel == "" {
+			return nil, fmt.Errorf("review profile not configured for project %s", d.project)
+		}
+		if strings.Count(instructions, reviewPanelMarker) != 1 {
+			return nil, fmt.Errorf("review template must contain exactly one review panel marker")
+		}
+		instructions = strings.Replace(instructions, reviewPanelMarker, d.review.panel, 1)
+	}
 	templateHash := digest(instructions)
-	// Only template text is substituted. Ticket/comment text is appended by the
-	// worker as JSON data and is never passed through a template engine.
+	// Only shared and reviewer assignment templates are substituted. The worker
+	// appends ticket/comment text as JSON data, without template processing.
 	payload.Instructions = strings.NewReplacer(
 		"{{task}}", id, "{{repo}}", repo, "{{branch}}", payload.Branch,
 		"{{head_sha}}", payload.HeadSHA, "{{pr}}", fmt.Sprint(payload.PR),

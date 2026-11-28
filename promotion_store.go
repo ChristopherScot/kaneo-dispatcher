@@ -29,7 +29,7 @@ const (
 var errAlreadyPromoted = errors.New("already promoted today")
 
 func (d *dispatcher) promotionStore(ctx context.Context) (*corev1.ConfigMap, error) {
-	return loadStateMap(ctx, d.workflows, promotionMap)
+	return loadStateMap(ctx, d.maps, promotionMap)
 }
 
 // lastPromotion is the day of the last claimed promotion, or "".
@@ -90,7 +90,7 @@ func (d *dispatcher) updatePromotions(ctx context.Context, decide func(*corev1.C
 		if err != nil || key == "" {
 			return err
 		}
-		err = saveState(ctx, d.workflows, cm, key, value)
+		err = saveState(ctx, d.maps, cm, key, value)
 		if !apierrors.IsConflict(err) && !apierrors.IsAlreadyExists(err) {
 			return err
 		}

@@ -132,7 +132,7 @@ func TestQueueDoesNotBypassReservedStageAfterRestart(t *testing.T) {
 	f.enqueue("first", authorColumn, "low", base)
 	f.reconcile(false)
 	f.enqueue("urgent", authorColumn, "urgent", base)
-	restarted := &dispatcher{workflows: f.d.workflows, unclaimed: f.d.unclaimed, stale: f.d.stale}
+	restarted := &dispatcher{maps: f.d.maps, unclaimed: f.d.unclaimed, stale: f.d.stale}
 	cm, err := restarted.commandStore(t.Context())
 	if err != nil {
 		t.Fatal(err)

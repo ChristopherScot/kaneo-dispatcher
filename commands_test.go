@@ -278,7 +278,7 @@ func TestStartAcknowledgmentRace(t *testing.T) {
 			f.stale("in-review")
 			command := commandFor(t, f, "in-review")
 			injected := false
-			f.d.workflows = commandStoreHook{f.d.workflows, func(cm *corev1.ConfigMap) error {
+			f.d.maps = commandStoreHook{f.d.maps, func(cm *corev1.ConfigMap) error {
 				current, err := readCommand(cm, "t1")
 				if err != nil {
 					return err
@@ -358,7 +358,7 @@ func TestLocallyDeferredMoveReleasesOwnedClaims(t *testing.T) {
 	f := newFixture(t)
 	f.stale("to-do")
 	command := commandFor(t, f, "to-do")
-	f.d.workflows = &cooldownOnMoveStore{ConfigMapInterface: f.d.workflows, d: f.d.dispatcher}
+	f.d.maps = &cooldownOnMoveStore{ConfigMapInterface: f.d.maps, d: f.d.dispatcher}
 	report := workerReport{Task: "t1", Command: command.ID, PromptDigest: command.Prompt.Digest, Event: "author-started"}
 	var deferred *kaneoDeferredError
 	if err := f.d.acceptReport(t.Context(), report); !errors.As(err, &deferred) {

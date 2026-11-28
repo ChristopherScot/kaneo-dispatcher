@@ -21,25 +21,27 @@ import (
 const commandMap = "kaneo-commands"
 
 type workerCommand struct {
-	Project     string         `json:"project,omitempty"`
-	Flow        string         `json:"flow,omitempty"`
-	FlowVersion int            `json:"flowVersion,omitempty"`
-	Prompt      *commandPrompt `json:"prompt,omitempty"`
-	MergePR     int            `json:"mergePR,omitempty"`
-	MergeSHA    string         `json:"mergeSHA,omitempty"`
-	ID          string         `json:"id"`
-	Repo        string         `json:"repo"`
-	Stage       string         `json:"stage"`
-	Phase       string         `json:"phase"`
-	Column      string         `json:"column"`
-	Visit       time.Time      `json:"visit"`
-	IssuedAt    time.Time      `json:"issuedAt"`
-	StartedAt   time.Time      `json:"startedAt"`
-	Outcome     string         `json:"outcome,omitempty"`
+	ReviewProfile       string         `json:"reviewProfile,omitempty"`
+	ReviewProfileDigest string         `json:"reviewProfileDigest,omitempty"`
+	Project             string         `json:"project,omitempty"`
+	Flow                string         `json:"flow,omitempty"`
+	FlowVersion         int            `json:"flowVersion,omitempty"`
+	Prompt              *commandPrompt `json:"prompt,omitempty"`
+	MergePR             int            `json:"mergePR,omitempty"`
+	MergeSHA            string         `json:"mergeSHA,omitempty"`
+	ID                  string         `json:"id"`
+	Repo                string         `json:"repo"`
+	Stage               string         `json:"stage"`
+	Phase               string         `json:"phase"`
+	Column              string         `json:"column"`
+	Visit               time.Time      `json:"visit"`
+	IssuedAt            time.Time      `json:"issuedAt"`
+	StartedAt           time.Time      `json:"startedAt"`
+	Outcome             string         `json:"outcome,omitempty"`
 }
 
 func (d *dispatcher) commandStore(ctx context.Context) (*corev1.ConfigMap, error) {
-	return loadStateMap(ctx, d.workflows, commandMap)
+	return loadStateMap(ctx, d.maps, commandMap)
 }
 
 // The command store holds two kinds of key besides bare task-id command
@@ -118,6 +120,9 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 	command.Prompt, err = d.snapshotPrompt(ctx, id, repo, command.Stage)
 	if err != nil {
 		return nil, err
+	}
+	if command.Stage == "merge" {
+		command.ReviewProfile, command.ReviewProfileDigest = d.review.name, d.review.digest
 	}
 	// Snapshot reads may be slow. A changed visit must not inherit this plan.
 	task, err := d.workflowTask(ctx, id)
@@ -649,7 +654,7 @@ func (d *dispatcher) saveCommandRecord(ctx context.Context, cm *corev1.ConfigMap
 			return blocked("command store exceeds safe budget; archive finished records")
 		}
 		copy := cm.DeepCopy()
-		err = saveState(ctx, d.workflows, copy, key, value)
+		err = saveState(ctx, d.maps, copy, key, value)
 		if err == nil {
 			*original = *copy
 			return nil

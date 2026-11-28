@@ -254,7 +254,7 @@ func TestPromoteNeverRepromotesItsOwnCardEvenAfterArchiving(t *testing.T) {
 		t.Fatal(err)
 	}
 	cm.Data = map[string]string{}
-	if _, err := f.d.workflows.Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
+	if _, err := f.d.maps.Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	f.enqueue("fresh", backlogColumn, "low", time.Now())
@@ -326,8 +326,8 @@ func TestClaimPromotionRereadsAfterAConflictingClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	today := f.d.today()
-	other := &dispatcher{workflows: f.d.workflows, now: f.d.now}
-	f.d.workflows = &racingMaps{ConfigMapInterface: f.d.workflows, other: func() {
+	other := &dispatcher{maps: f.d.maps, now: f.d.now}
+	f.d.maps = &racingMaps{ConfigMapInterface: f.d.maps, other: func() {
 		if err := other.claimPromotion(t.Context(), today); err != nil {
 			t.Errorf("other replica's claimPromotion(%s) error = %v", today, err)
 		}

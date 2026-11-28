@@ -582,7 +582,7 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 		if err != nil {
 			return result, err
 		}
-		cm, state, err := loadWorkflow(ctx, d.workflows, id)
+		cm, state, err := loadWorkflow(ctx, d.maps, id)
 		if err != nil {
 			return result, err
 		}
@@ -675,7 +675,7 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 		if dry {
 			return cardResult{skipped, id + ": sequential workflow [dry-run]"}, nil
 		}
-		if err := saveState(ctx, d.workflows, cm, id, &decision.State); err != nil {
+		if err := saveState(ctx, d.maps, cm, id, &decision.State); err != nil {
 			return result, err
 		}
 		if prepared == nil {
@@ -686,7 +686,7 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 			if !prepared.attempted {
 				// Only undo our own claim, and only when PUT was never reached.
 				// A competing writer wins the CAS; its state is never overwritten.
-				if restoreErr := saveState(ctx, d.workflows, cm, id, state); restoreErr != nil {
+				if restoreErr := saveState(ctx, d.maps, cm, id, state); restoreErr != nil {
 					return result, errors.Join(err, restoreErr)
 				}
 			}
@@ -771,7 +771,7 @@ func (read *workflowRead) gate(ctx context.Context, id string) error {
 	if task.Status != strandedColumn {
 		return blocked("parent %s is not In Progress", parent)
 	}
-	_, state, err := loadWorkflow(ctx, d.workflows, parent)
+	_, state, err := loadWorkflow(ctx, d.maps, parent)
 	if err != nil {
 		return err
 	}
@@ -795,7 +795,7 @@ func (read *workflowRead) gate(ctx context.Context, id string) error {
 // Membership survives relation deletion. Without this lookup, detaching a
 // queued child would turn it into unrestricted standalone work.
 func (d *dispatcher) workflowMembership(ctx context.Context, id string) (string, error) {
-	cm, _, err := loadWorkflow(ctx, d.workflows, id)
+	cm, _, err := loadWorkflow(ctx, d.maps, id)
 	if err != nil {
 		return "", err
 	}

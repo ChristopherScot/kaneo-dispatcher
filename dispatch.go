@@ -84,26 +84,27 @@ type waker func(ctx context.Context) error
 // the Secret behind them changes, so a rotated credential reaches a
 // running pod by replacing it.
 type dispatcher struct {
-	owner        string          // GitHub owner allowed for all worker stages
-	branchPrefix string          // a stage branches from the task id; the sweep looks it up
-	projects     []projectConfig // allowlist for new work
-	kaneoURL     string
-	githubURL    string
-	apiKey       string // Kaneo: reads a card's labels, and the board
-	secret       []byte // the HMAC key Kaneo signs deliveries with
-	ghToken      string
-	stale        time.Duration // grace period after a worker starts
-	unclaimed    time.Duration // retry delay when no worker has started
-	workflows    typedcorev1.ConfigMapInterface
-	kaneoLimit   kaneoCooldown
-	sweepMu      sync.Mutex // prevent overlapping asynchronous sweeps
-	promoteMu    sync.Mutex // prevent overlapping promotions; separate so a sweep cannot cost the day's promotion
-	exec         execer
-	wake         waker
-	usage        usageReader
-	minRemaining float64 // share of each Claude window that must remain for a promotion
-	now          func() time.Time
-	client       *http.Client
+	owner          string                   // GitHub owner allowed for all worker stages
+	branchPrefix   string                   // a stage branches from the task id; the sweep looks it up
+	projects       []projectConfig          // allowlist for new work
+	reviewProfiles map[string]reviewProfile // immutable after startup
+	kaneoURL       string
+	githubURL      string
+	apiKey         string // Kaneo: reads a card's labels, and the board
+	secret         []byte // the HMAC key Kaneo signs deliveries with
+	ghToken        string
+	stale          time.Duration                  // grace period after a worker starts
+	unclaimed      time.Duration                  // retry delay when no worker has started
+	maps           typedcorev1.ConfigMapInterface // the runtime ConfigMaps: workflows, commands, promotion
+	kaneoLimit     kaneoCooldown
+	sweepMu        sync.Mutex // prevent overlapping asynchronous sweeps
+	promoteMu      sync.Mutex // prevent overlapping promotions; separate so a sweep cannot cost the day's promotion
+	exec           execer
+	wake           waker
+	usage          usageReader
+	minRemaining   float64 // share of each Claude window that must remain for a promotion
+	now            func() time.Time
+	client         *http.Client
 
 	// inflight counts work started after a 202 was already sent, which
 	// is everything that talks to Kaneo, GitHub or a pod. main drains it
@@ -129,12 +130,21 @@ func fromEnv() (*dispatcher, error) {
 	}
 	secret := need("KANEO_WEBHOOK_SECRET")
 	apiKey := need("KANEO_API_KEY")
+	// No default here: config.yaml always sets it, and is where it is tuned.
+	minRemainingSetting := need("AUTOPROMOTE_MIN_REMAINING")
 	projects, projectErr := parseProjects(os.Getenv("KANEO_PROJECTS"), os.Getenv("KANEO_PROJECT_ID"))
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("%s not set; see config.yaml", strings.Join(missing, ", "))
 	}
 	if projectErr != nil {
 		return nil, projectErr
+	}
+	profiles, err := loadReviewProfiles(reviewProfileFiles)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateProjectProfiles(projects, profiles); err != nil {
+		return nil, err
 	}
 	stale, err := time.ParseDuration(envOr("RECONCILE_STALE", "4h"))
 	if err != nil || stale <= 0 {
@@ -144,7 +154,7 @@ func fromEnv() (*dispatcher, error) {
 	if err != nil || unclaimed <= 0 {
 		return nil, fmt.Errorf("RECONCILE_UNCLAIMED must be a positive duration")
 	}
-	minRemaining, err := strconv.ParseFloat(envOr("AUTOPROMOTE_MIN_REMAINING", "0.5"), 64)
+	minRemaining, err := strconv.ParseFloat(minRemainingSetting, 64)
 	if err != nil || minRemaining < 0 || minRemaining >= 1 {
 		return nil, fmt.Errorf("AUTOPROMOTE_MIN_REMAINING must be a fraction in [0, 1)")
 	}
@@ -156,20 +166,21 @@ func fromEnv() (*dispatcher, error) {
 		// Same defaults and same variables as pod-common.sh, so a short
 		// repo: label and a branch name resolve the same way here as in
 		// the scripts.
-		owner:        envOr("NIGHTLY_OWNER", "ChristopherScot"),
-		branchPrefix: envOr("KANEO_BRANCH_PREFIX", "fix/"),
-		projects:     projects,
-		kaneoURL:     envOr("KANEO_API_URL", "http://kaneo.kaneo.svc.cluster.local:5173"),
-		githubURL:    envOr("GITHUB_API_URL", "https://api.github.com"),
-		apiKey:       apiKey,
-		secret:       []byte(secret),
+		owner:          envOr("NIGHTLY_OWNER", "ChristopherScot"),
+		branchPrefix:   envOr("KANEO_BRANCH_PREFIX", "fix/"),
+		projects:       projects,
+		reviewProfiles: profiles,
+		kaneoURL:       envOr("KANEO_API_URL", "http://kaneo.kaneo.svc.cluster.local:5173"),
+		githubURL:      envOr("GITHUB_API_URL", "https://api.github.com"),
+		apiKey:         apiKey,
+		secret:         []byte(secret),
 		// Legacy standalone webhooks can launch without GitHub access.
 		// Workflow dependency/completion gates fail closed if it is unavailable.
 		ghToken:      os.Getenv("GITHUB_TOKEN"),
 		stale:        stale,
 		unclaimed:    unclaimed,
 		exec:         pods.exec,
-		workflows:    pods.maps,
+		maps:         pods.maps,
 		wake:         pods.wake,
 		usage:        pods.usage,
 		minRemaining: minRemaining,

@@ -95,3 +95,42 @@ func TestReportsRequireExactAcknowledgment(t *testing.T) {
 		})
 	}
 }
+
+// The dispatcher test verifies that this fixture is its actual assembled custom
+// profile prompt. Exercise the existing worker without any new protocol fields.
+func TestReviewProfileCommandRendering(t *testing.T) {
+	raw, err := os.ReadFile("../../testdata/review-profile-command.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var command protocol.Command
+	if err := json.Unmarshal(raw, &command); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/worker-command" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	r := runner{cfg: Config{Task: command.Task, Command: command.Command, Repo: command.Repo, Stage: command.Stage, DispatcherURL: srv.URL}, http: srv.Client(), key: "key", dir: filepath.Join(root, "repo"), archive: filepath.Join(root, "commands", command.Command), log: log.New(io.Discard, "", 0)}
+	if err := r.fetch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"Review repo TestOwner/testrepo, task t1, branch fix/t1, head abc, PR 1.", "Workspace: " + r.dir, "Verdict: " + filepath.Join(r.archive, "verdict.txt"), "Preserve $KEEP_LITERAL", "Keep ticket {{repo}} and $TICKET literal.", "VERDICT: NO-MERGE"} {
+		if !strings.Contains(r.prompt, expected) {
+			t.Errorf("rendered profile missing %q", expected)
+		}
+	}
+	archived, err := os.ReadFile(filepath.Join(r.archive, "payload.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(archived) != command.Prompt.Payload {
+		t.Fatal("worker changed frozen payload")
+	}
+}

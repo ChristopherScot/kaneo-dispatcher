@@ -327,24 +327,29 @@ func newFixture(t *testing.T) *fixture {
 	slog.SetDefault(slog.New(slog.NewTextHandler(f.log, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	shared := &dispatcher{
-		workflows:    workflowStore(t),
-		owner:        "TestOwner",
-		branchPrefix: "fix/",
-		projects:     []projectConfig{{ID: "proj", Flow: "default"}},
-		kaneoURL:     ks.URL,
-		githubURL:    gs.URL,
-		apiKey:       "testkey",
-		secret:       []byte(testSecret),
-		ghToken:      "ghtoken",
-		stale:        4 * time.Hour,
-		unclaimed:    15 * time.Minute,
-		now:          time.Now,
-		exec:         f.pods.exec,
-		wake:         f.pods.wake,
-		client:       &http.Client{Timeout: 5 * time.Second},
+	profiles, err := loadReviewProfiles(reviewProfileFiles)
+	if err != nil {
+		t.Fatal(err)
 	}
-	f.d = &projectDispatcher{dispatcher: shared, project: "proj", flow: dispatchFlow{name: "default", version: 1}}
+	shared := &dispatcher{
+		reviewProfiles: profiles,
+		maps:           workflowStore(t),
+		owner:          "TestOwner",
+		branchPrefix:   "fix/",
+		projects:       []projectConfig{{ID: "proj", Flow: "default"}},
+		kaneoURL:       ks.URL,
+		githubURL:      gs.URL,
+		apiKey:         "testkey",
+		secret:         []byte(testSecret),
+		ghToken:        "ghtoken",
+		stale:          4 * time.Hour,
+		unclaimed:      15 * time.Minute,
+		now:            time.Now,
+		exec:           f.pods.exec,
+		wake:           f.pods.wake,
+		client:         &http.Client{Timeout: 5 * time.Second},
+	}
+	f.d = &projectDispatcher{dispatcher: shared, project: "proj", flow: dispatchFlow{name: "default", version: 1}, review: profiles[generalReviewProfile]}
 	return f
 }
 
