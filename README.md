@@ -227,8 +227,8 @@ could move:
    board, since the boards share the session pods. Needs Human Review and Done
    do not count: nothing is running there.
 3. No promotion has been claimed today.
-4. A backlog card qualifies: automation has never issued a command for it or
-   moved it into or out of Backlog, and it passes the launch gate (not `workflow:manual`, no unmet
+4. A backlog card qualifies: daily promotion has never promoted it, the
+   dispatcher holds no command or move record for it, and it passes the launch gate (not `workflow:manual`, no unmet
    dependency, not a workflow parent or child) and has exactly one in-scope
    `repo:` label. `author-failed` returns cards to Backlog; this rule stops a
    failing card being retried daily. Dragging it to To Do still retries it.
@@ -244,12 +244,17 @@ second trigger - a manual Job, a second replica during a rollout - holds
 instead of promoting another card. A claim whose move then fails still counts;
 tomorrow is the retry.
 
-`kaneo-promotion` also holds an `attempted.<task-id>` mark, written before any
-automated move into or out of Backlog. It is a separate ConfigMap from
-`kaneo-commands` for two reasons: every dispatcher version reads the command
-store as commands, so older replicas must never meet these keys; and the
-command store is archived for space, while the marks must outlive that. Never
-archive `kaneo-promotion`; it holds a few dozen bytes per card. Kaneo has no
+Once the card has moved, `kaneo-promotion` also records an `attempted.<task-id>`
+mark for it, so a promoted card that later fails back to Backlog is never
+promoted again. Only promotion writes this map; ordinary moves and worker
+reports never wait on it. It is a separate ConfigMap from `kaneo-commands` for
+two reasons: every dispatcher version reads the command store as commands, so
+older replicas must never meet these keys; and the command store is archived
+for space, while the marks must outlive that. Never archive `kaneo-promotion`;
+it gains at most one small mark a day.
+
+Backlog cards are checked one priority at a time, highest first, so lower
+priorities cost no Kaneo reads on a day a higher one has an eligible card. Kaneo has no
 conditional writes, so a card dragged in during the final milliseconds can
 still land beside the promoted one; the stage queue runs both in turn.
 
@@ -268,8 +273,11 @@ and nothing is promoted, so a format change shows up as daily
 interactive sessions included. The probe costs a fraction of a cent of cached
 system prompt (about $0.003 measured).
 
-Every outcome is one `promoted`, `promotion held` (with a reason) or
-`promotion failed` log line carrying the two utilizations. `?dry` wakes the
+`POST /promote` answers 202 with the body `promotion accepted`, which the
+CronJob checks: a dispatcher from before promotion also answers any POST with
+202, through its webhook route, and does nothing. Every outcome is one
+`promoted`, `promotion held` (with a reason) or `promotion failed` log line
+carrying the two utilizations. `?dry` wakes the
 pods and reads usage but neither claims the day nor moves anything.
 
 ## Dispatcher-owned prompts
@@ -455,10 +463,10 @@ that command. Moving the card alone does not clear this uncertainty:
 The ConfigMaps are runtime data, not Argo-managed manifests. Their size is
 bounded by Kubernetes' ConfigMap limit; archive finished records deliberately
 before growing this beyond a small board. Never delete unresolved claims or
-revert evidence as routine cleanup. Archiving is safe for daily promotion,
-whose own marks live in `kaneo-promotion`, except for cards that failed back to
-Backlog before promotion shipped: those are recognised only by their command or
-`move.` record, so keep the records of cards still in Backlog. Kaneo still lacks conditional writes, so a
+revert evidence as routine cleanup. Daily promotion's own marks live in
+`kaneo-promotion`, but a card a human started that failed back to Backlog is
+recognised only by its command or `move.` record: keep the records of cards
+still in Backlog. Kaneo still lacks conditional writes, so a
 manual edit racing the final API read/write remains a limitation.
 
 ## Sequential subtasks

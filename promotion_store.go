@@ -7,20 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// promotionMap holds the last claimed promotion day and every card
-// automation has sent into or taken out of Backlog. It is its own ConfigMap,
-// not keys in the command store, for two reasons: every dispatcher version
-// reads the command store as commands, so older replicas during a rollout or
-// after a rollback must never meet these keys; and the command store is
-// archived for space, while these marks must outlive that. Each mark is a
-// few dozen bytes, so the map stays small for the life of a board.
+// promotionMap holds the last claimed promotion day and every card daily
+// promotion has promoted. It belongs to promotion alone: nothing else writes
+// it, and no other path waits on it. It is not keys in the command store for
+// two reasons: every dispatcher version reads that store as commands, so older
+// replicas during a rollout or after a rollback must never meet these keys;
+// and that store is archived for space, while these marks must outlive that.
+// One mark per promoted card - at most one a day - keeps it small.
 const promotionMap = "kaneo-promotion"
 
 const (
@@ -31,16 +29,7 @@ const (
 var errAlreadyPromoted = errors.New("already promoted today")
 
 func (d *dispatcher) promotionStore(ctx context.Context) (*corev1.ConfigMap, error) {
-	if d.workflows == nil {
-		return nil, fmt.Errorf("promotion store not configured")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cm, err := d.workflows.Get(ctx, promotionMap, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: promotionMap}, Data: map[string]string{}}, nil
-	}
-	return cm, err
+	return loadStateMap(ctx, d.workflows, promotionMap)
 }
 
 // lastPromotion is the day of the last claimed promotion, or "".
@@ -56,20 +45,19 @@ func lastPromotion(cm *corev1.ConfigMap) (string, error) {
 	return day, nil
 }
 
-// attempted is true once automation has moved the card into or out of
-// Backlog.
+// attempted is true once daily promotion has promoted the card.
 func attempted(cm *corev1.ConfigMap, id string) bool {
 	return cm.Data[attemptedPrefix+id] != ""
 }
 
-// markAttempted records that automation moved the card across Backlog's
-// edge. Idempotent: a card already marked is left alone.
+// markAttempted records that daily promotion promoted the card. Idempotent:
+// a card already marked is left alone.
 func (d *dispatcher) markAttempted(ctx context.Context, id string) error {
 	return d.updatePromotions(ctx, func(cm *corev1.ConfigMap) (string, any, error) {
 		if attempted(cm, id) {
 			return "", nil, nil
 		}
-		return attemptedPrefix + id, d.now().UTC(), nil
+		return attemptedPrefix + id, d.clockNow().UTC(), nil
 	})
 }
 

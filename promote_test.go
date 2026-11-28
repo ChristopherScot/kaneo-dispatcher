@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
 // A rate_limit_event as Claude Code 2.1 printed it in claude-session-1.
@@ -237,7 +240,30 @@ func TestPromoteClaimsTheDayItMovesIn(t *testing.T) {
 	f.wantColumns(map[string]string{"first": "done", "second": backlogColumn})
 }
 
-func TestPromoteSkipsCardsAutomationSentBackEvenAfterArchiving(t *testing.T) {
+func TestPromoteNeverRepromotesItsOwnCardEvenAfterArchiving(t *testing.T) {
+	f := promotable(t)
+	now := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
+	f.d.now = func() time.Time { return now }
+	f.enqueue("first", backlogColumn, "urgent", time.Now().Add(-time.Hour))
+	f.promote(false)
+	// The author fails it back to Backlog, and an operator archives the
+	// command store, dropping its move record.
+	f.kaneo.tasks["first"]["status"] = backlogColumn
+	cm, err := f.d.commandStore(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data = map[string]string{}
+	if _, err := f.d.workflows.Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	f.enqueue("fresh", backlogColumn, "low", time.Now())
+	now = now.Add(24 * time.Hour)
+	f.promote(false)
+	f.wantColumns(map[string]string{"first": backlogColumn, "fresh": authorColumn})
+}
+
+func TestBacklogMovesLeaveThePromotionStoreAlone(t *testing.T) {
 	f := promotable(t)
 	f.enqueue("failed", "in-progress", "urgent", time.Now().Add(-time.Hour))
 	scope, err := f.d.projectScope(f.d.projects[0])
@@ -248,21 +274,78 @@ func TestPromoteSkipsCardsAutomationSentBackEvenAfterArchiving(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if moved, err := scope.moveTicket(t.Context(), "failed", "in-progress", "author-failed", work.enteredAt, false); err != nil || !moved {
-		t.Fatalf("moveTicket(author-failed) = %v, %v; want true, nil", moved, err)
+	if _, err := scope.moveTicket(t.Context(), "failed", "in-progress", "author-failed", work.enteredAt, false); err != nil {
+		t.Fatalf("moveTicket(author-failed) error = %v", err)
 	}
-	// An operator archives the command store, dropping the move record.
-	cm, err := f.d.commandStore(t.Context())
+	promotions, err := f.d.promotionStore(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	cm.Data = map[string]string{}
-	if _, err := f.d.workflows.Update(t.Context(), cm, metav1.UpdateOptions{}); err != nil {
+	if len(promotions.Data) != 0 {
+		t.Errorf("an author-failed move wrote %s: %v, want nothing", promotionMap, promotions.Data)
+	}
+}
+
+func TestPromoteHoldsWhenTheChosenCardMovesDuringTheProbe(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("c", backlogColumn, "medium", time.Now())
+	f.d.usage = func(context.Context, string) (claudeUsage, error) {
+		f.kaneo.mu.Lock()
+		defer f.kaneo.mu.Unlock()
+		f.kaneo.tasks["c"]["status"] = "done" // closed by hand meanwhile
+		return claudeUsage{FiveHour: usageWindow{Utilization: 0.1}, SevenDay: usageWindow{Utilization: 0.1}}, nil
+	}
+	p, err := f.d.promote(t.Context(), false)
+	if err != nil {
+		t.Fatalf("promote() error = %v, want a hold", err)
+	}
+	if p.promoted != "" {
+		t.Errorf("promote() promoted %q, want a hold", p.promoted)
+	}
+	f.wantColumns(map[string]string{"c": "done"})
+}
+
+// racingMaps lets another replica write the promotion map just before this
+// one's first update of it.
+type racingMaps struct {
+	typedcorev1.ConfigMapInterface
+	once  sync.Once
+	other func()
+}
+
+func (r *racingMaps) Update(ctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+	if cm.Name == promotionMap {
+		r.once.Do(r.other)
+	}
+	return r.ConfigMapInterface.Update(ctx, cm, opts)
+}
+
+func TestClaimPromotionRereadsAfterAConflictingClaim(t *testing.T) {
+	f := promotable(t)
+	if err := f.d.markAttempted(t.Context(), "earlier"); err != nil { // the map exists, so claims update it
 		t.Fatal(err)
 	}
-	f.enqueue("fresh", backlogColumn, "low", time.Now())
-	f.promote(false)
-	f.wantColumns(map[string]string{"failed": backlogColumn, "fresh": authorColumn})
+	today := f.d.today()
+	other := &dispatcher{workflows: f.d.workflows, now: f.d.now}
+	f.d.workflows = &racingMaps{ConfigMapInterface: f.d.workflows, other: func() {
+		if err := other.claimPromotion(t.Context(), today); err != nil {
+			t.Errorf("other replica's claimPromotion(%s) error = %v", today, err)
+		}
+	}}
+	if err := f.d.claimPromotion(t.Context(), today); !errors.Is(err, errAlreadyPromoted) {
+		t.Errorf("claimPromotion(%s) after a conflicting claim error = %v, want errAlreadyPromoted", today, err)
+	}
+}
+
+func TestPromoteRouteNamesItselfForTheCronJob(t *testing.T) {
+	f := promotable(t)
+	if w := f.signed("/promote", ""); w.Body.String() != promoteAccepted+"\n" {
+		t.Errorf("POST /promote body = %q, want %q", w.Body.String(), promoteAccepted+"\n")
+	}
+	// A dispatcher from before promotion answers through its webhook route.
+	if w := f.signed("/", ""); w.Body.String() == promoteAccepted+"\n" {
+		t.Error("the webhook route answers like /promote, so the CronJob cannot tell them apart")
+	}
 }
 
 func TestPromoteLeavesTheCommandStoreReadableByOlderDispatchers(t *testing.T) {

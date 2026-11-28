@@ -16,7 +16,6 @@ import (
 	"github.com/ChristopherScot/kaneo-dispatcher/internal/protocol"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const commandMap = "kaneo-commands"
@@ -40,16 +39,7 @@ type workerCommand struct {
 }
 
 func (d *dispatcher) commandStore(ctx context.Context) (*corev1.ConfigMap, error) {
-	if d.workflows == nil {
-		return nil, fmt.Errorf("command store not configured")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cm, err := d.workflows.Get(ctx, commandMap, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: commandMap}, Data: map[string]string{}}, nil
-	}
-	return cm, err
+	return loadStateMap(ctx, d.workflows, commandMap)
 }
 
 // The command store holds two kinds of key besides bare task-id command
@@ -69,8 +59,7 @@ func isCommandRecord(key string) bool {
 }
 
 // automationTouched is true once the dispatcher has issued a command for the
-// card or moved it. Archiving may remove these records; promotion also keeps
-// its own durable mark (markAttempted).
+// card or moved it. Archiving removes these records; see the README.
 func automationTouched(cm *corev1.ConfigMap, id string) bool {
 	return cm.Data[id] != "" || cm.Data[moveKey(id)] != ""
 }
@@ -225,14 +214,6 @@ func (d *projectDispatcher) applyMove(ctx context.Context, move *ticketMove, dry
 		}
 		if previous.From == intent.From && previous.Visit.Equal(intent.Visit) {
 			return false, blocked("previous move of %s has an uncertain outcome", intent.Task)
-		}
-	}
-	// A card automation sends into or out of Backlog is never fresh work for
-	// daily promotion again. Marked before the intent is claimed, so a failed
-	// mark leaves nothing to recover.
-	if intent.From == backlogColumn || intent.To == backlogColumn {
-		if err := d.markAttempted(ctx, intent.Task); err != nil {
-			return false, err
 		}
 	}
 	if err := d.saveCommandRecord(ctx, cm, key, &intent); err != nil {

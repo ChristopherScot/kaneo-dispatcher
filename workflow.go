@@ -345,15 +345,7 @@ func (d *workflowRead) workflowOrder(ctx context.Context, parent string, childre
 }
 
 func loadWorkflow(ctx context.Context, maps typedcorev1.ConfigMapInterface, parent string) (*corev1.ConfigMap, *workflow, error) {
-	if maps == nil {
-		return nil, nil, fmt.Errorf("workflow store not configured")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cm, err := maps.Get(ctx, workflowMap, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: workflowMap}, Data: map[string]string{}}, nil, nil
-	}
+	cm, err := loadStateMap(ctx, maps, workflowMap)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -385,6 +377,21 @@ func loadWorkflow(ctx context.Context, maps typedcorev1.ConfigMapInterface, pare
 
 // Kubernetes resourceVersion is the compare-and-swap. Conflicts stop this
 // attempt before touching Kaneo; the next webhook/sweep reads the winner.
+// loadStateMap reads one of the dispatcher's runtime ConfigMaps. A map that
+// does not exist yet reads as empty; the first save creates it.
+func loadStateMap(ctx context.Context, maps typedcorev1.ConfigMapInterface, name string) (*corev1.ConfigMap, error) {
+	if maps == nil {
+		return nil, fmt.Errorf("%s store not configured", name)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cm, err := maps.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name}, Data: map[string]string{}}, nil
+	}
+	return cm, err
+}
+
 func saveState(ctx context.Context, maps typedcorev1.ConfigMapInterface, cm *corev1.ConfigMap, parent string, state any) error {
 	raw, err := json.Marshal(state)
 	if err != nil {
