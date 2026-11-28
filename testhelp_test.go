@@ -117,16 +117,19 @@ func (r *recorder) launches() []execCall {
 // stubKaneo answers the three API calls the dispatcher makes. Empty
 // answers are encoded as [] rather than null, as the real API does.
 type stubKaneo struct {
-	mu        sync.Mutex
-	labels    map[string][]string // task id -> label names
-	labelErr  int                 // non-zero: answer every label lookup with this status
-	relations []taskRelation
-	activity  map[string][]map[string]string
-	board     any // what /task/tasks/{project} returns
-	hits      int
-	tasks     map[string]map[string]any
-	puts      int
-	putStatus int
+	mu          sync.Mutex
+	labels      map[string][]string // task id -> label names
+	labelErr    int                 // non-zero: answer every label lookup with this status
+	relations   []taskRelation
+	activity    map[string][]map[string]string
+	boards      map[string]any // optional per-project responses
+	boardErrors map[string]int
+	artifacts   []string
+	board       any // what /task/tasks/{project} returns
+	hits        int
+	tasks       map[string]map[string]any
+	puts        int
+	putStatus   int
 }
 
 func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -163,6 +166,15 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(acts)
 	case strings.HasPrefix(r.URL.Path, "/api/task/tasks/"):
+		project := strings.TrimPrefix(r.URL.Path, "/api/task/tasks/")
+		if status := s.boardErrors[project]; status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		if b, ok := s.boards[project]; ok {
+			_ = json.NewEncoder(w).Encode(b)
+			break
+		}
 		if s.board != nil {
 			_ = json.NewEncoder(w).Encode(s.board)
 			break
@@ -171,7 +183,7 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for _, status := range []string{"backlog", "to-do", "in-progress", "in-review", "mergeable", "needs-human-review", "done"} {
 			tasks := []map[string]any{}
 			for _, task := range s.tasks {
-				if task["status"] == status {
+				if task["status"] == status && task["projectId"] == strings.TrimPrefix(r.URL.Path, "/api/task/tasks/") {
 					tasks = append(tasks, task)
 				}
 			}
@@ -196,6 +208,9 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(s.tasks[id])
 
+	case strings.HasPrefix(r.URL.Path, "/api/comment/"):
+		s.artifacts = append(s.artifacts, strings.TrimPrefix(r.URL.Path, "/api/comment/"))
+		_, _ = w.Write([]byte(`{}`))
 	default:
 		http.NotFound(w, r)
 	}
@@ -284,7 +299,7 @@ func (l *lockedBuffer) String() string {
 // fixture is a dispatcher wired to the fakes above.
 type fixture struct {
 	t      *testing.T
-	d      *dispatcher
+	d      *projectDispatcher
 	kaneo  *stubKaneo
 	github *stubGitHub
 	pods   *recorder
@@ -312,11 +327,11 @@ func newFixture(t *testing.T) *fixture {
 	slog.SetDefault(slog.New(slog.NewTextHandler(f.log, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	f.d = &dispatcher{
+	shared := &dispatcher{
 		workflows:    workflowStore(t),
 		owner:        "TestOwner",
 		branchPrefix: "fix/",
-		project:      "proj",
+		projects:     []projectConfig{{ID: "proj", Flow: "default"}},
 		kaneoURL:     ks.URL,
 		githubURL:    gs.URL,
 		apiKey:       "testkey",
@@ -328,6 +343,7 @@ func newFixture(t *testing.T) *fixture {
 		wake:         f.pods.wake,
 		client:       &http.Client{Timeout: 5 * time.Second},
 	}
+	f.d = &projectDispatcher{dispatcher: shared, project: "proj", flow: dispatchFlow{name: "default", version: 1}}
 	return f
 }
 

@@ -57,55 +57,64 @@ func reportTo(t *testing.T, f *fixture, command *workerCommand, event string) in
 }
 
 func TestCommandLifecycleAndStaleReports(t *testing.T) {
-	f := newFixture(t)
-	f.stale("to-do")
-	f.kaneo.board = nil
-	command := commandFor(t, f, "to-do")
-	if got := reportTo(t, f, command, "author-started"); got != 200 {
-		t.Fatalf("start: %d", got)
-	}
-	if f.kaneo.tasks["t1"]["status"] != "in-progress" {
-		t.Fatal("start did not move card")
-	}
-	work, err := f.d.taskWork(t.Context(), "t1", routes[authorColumn])
-	if err != nil {
-		t.Fatal(err)
-	}
-	work, err = f.d.commandWork(t.Context(), "t1", routes[authorColumn], work)
-	if err != nil || work.startedAt.IsZero() {
-		t.Fatalf("no durable start: %+v %v", work, err)
-	}
-	if got := reportTo(t, f, command, "author-started"); got != 409 {
-		t.Fatalf("duplicate start: %d", got)
-	}
-	if got := reportTo(t, f, command, "test-succeeded"); got != 409 {
-		t.Fatalf("wrong stage: %d", got)
-	}
-	f.github.prs["TestOwner:fix/t1"] = openPR("abc")
-	if got := reportTo(t, f, command, "author-succeeded"); got != 200 {
-		t.Fatalf("outcome: %d", got)
-	}
-	cm, err := f.d.commandStore(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	next, err := readCommand(cm, "t1")
-	if err != nil || next == nil || next.Stage != "test" {
-		t.Fatalf("next stage not commanded: %+v %v", next, err)
-	}
-	if got := reportTo(t, f, command, "author-failed"); got != 409 {
-		t.Fatalf("obsolete command: %d", got)
-	}
-	if got := reportTo(t, f, next, "test-started"); got != 200 {
-		t.Fatalf("next start: %d", got)
-	}
-	// Same column, different visit: a drag away and back revokes the old run.
-	f.kaneo.activity["t1"] = append(f.kaneo.activity["t1"], map[string]string{"type": "status_changed", "createdAt": time.Now().Add(time.Second).Format(time.RFC3339Nano)})
-	if got := reportTo(t, f, next, "test-succeeded"); got != 409 {
-		t.Fatalf("stale visit accepted: %d", got)
-	}
-	if f.kaneo.tasks["t1"]["status"] != "in-review" {
-		t.Fatal("stale result moved card")
+	for _, project := range []string{"proj", "second"} {
+		t.Run(project, func(t *testing.T) {
+			f := newFixture(t)
+			f.stale("to-do")
+			if project == "second" {
+				f.d = f.addProject(project)
+				f.kaneo.tasks["t1"]["projectId"] = project
+			}
+			f.kaneo.board = nil
+			command := commandFor(t, f, "to-do")
+			if got := reportTo(t, f, command, "author-started"); got != 200 {
+				t.Fatalf("start: %d", got)
+			}
+			if f.kaneo.tasks["t1"]["status"] != "in-progress" {
+				t.Fatal("start did not move card")
+			}
+			work, err := f.d.taskWork(t.Context(), "t1", routes[authorColumn])
+			if err != nil {
+				t.Fatal(err)
+			}
+			work, err = f.d.commandWork(t.Context(), "t1", routes[authorColumn], work)
+			if err != nil || work.startedAt.IsZero() {
+				t.Fatalf("no durable start: %+v %v", work, err)
+			}
+			if got := reportTo(t, f, command, "author-started"); got != 409 {
+				t.Fatalf("duplicate start: %d", got)
+			}
+			if got := reportTo(t, f, command, "test-succeeded"); got != 409 {
+				t.Fatalf("wrong stage: %d", got)
+			}
+			f.github.prs["TestOwner:fix/t1"] = openPR("abc")
+			if got := reportTo(t, f, command, "author-succeeded"); got != 200 {
+				t.Fatalf("outcome: %d", got)
+			}
+			cm, err := f.d.commandStore(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, err := readCommand(cm, "t1")
+			if err != nil || next == nil || next.Stage != "test" {
+				t.Fatalf("next stage not commanded: %+v %v", next, err)
+			}
+			if got := reportTo(t, f, command, "author-failed"); got != 409 {
+				t.Fatalf("obsolete command: %d", got)
+			}
+			if got := reportTo(t, f, next, "test-started"); got != 200 {
+				t.Fatalf("next start: %d", got)
+			}
+			// Same column, different visit: a drag away and back revokes the old run.
+			f.kaneo.activity["t1"] = append(f.kaneo.activity["t1"], map[string]string{"type": "status_changed", "createdAt": time.Now().Add(time.Second).Format(time.RFC3339Nano)})
+			if got := reportTo(t, f, next, "test-succeeded"); got != 409 {
+				t.Fatalf("stale visit accepted: %d", got)
+			}
+			if f.kaneo.tasks["t1"]["status"] != "in-review" {
+				t.Fatal("stale result moved card")
+			}
+
+		})
 	}
 }
 
@@ -349,7 +358,7 @@ func TestLocallyDeferredMoveReleasesOwnedClaims(t *testing.T) {
 	f := newFixture(t)
 	f.stale("to-do")
 	command := commandFor(t, f, "to-do")
-	f.d.workflows = &cooldownOnMoveStore{ConfigMapInterface: f.d.workflows, d: f.d}
+	f.d.workflows = &cooldownOnMoveStore{ConfigMapInterface: f.d.workflows, d: f.d.dispatcher}
 	report := workerReport{Task: "t1", Command: command.ID, PromptDigest: command.Prompt.Digest, Event: "author-started"}
 	var deferred *kaneoDeferredError
 	if err := f.d.acceptReport(t.Context(), report); !errors.As(err, &deferred) {

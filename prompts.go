@@ -36,7 +36,7 @@ func digest(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (d *dispatcher) snapshotPrompt(ctx context.Context, id, repo, stage string) (*commandPrompt, error) {
+func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatcher, id, repo, stage string) (*commandPrompt, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	payload := promptPayload{Version: 1, Repo: repo, Stage: stage, Branch: d.branchPrefix + id, Comments: []promptComment{}}
@@ -205,6 +205,10 @@ func (d *dispatcher) workerPrompt(w http.ResponseWriter, r *http.Request) {
 	command, err := readCommand(cm, request.Task)
 	if err != nil || command == nil || command.ID != request.Command || command.Prompt == nil || command.Prompt.Payload == "" || (command.Phase != "issued" && command.Phase != "running") {
 		http.Error(w, "command has no available prompt", 409)
+		return
+	}
+	if _, err := d.commandScope(request.Task, command); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 	if err := d.requireRepository(command.Repo); err != nil {

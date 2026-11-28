@@ -23,18 +23,21 @@ import (
 const commandMap = "kaneo-commands"
 
 type workerCommand struct {
-	Prompt    *commandPrompt `json:"prompt,omitempty"`
-	MergePR   int            `json:"mergePR,omitempty"`
-	MergeSHA  string         `json:"mergeSHA,omitempty"`
-	ID        string         `json:"id"`
-	Repo      string         `json:"repo"`
-	Stage     string         `json:"stage"`
-	Phase     string         `json:"phase"`
-	Column    string         `json:"column"`
-	Visit     time.Time      `json:"visit"`
-	IssuedAt  time.Time      `json:"issuedAt"`
-	StartedAt time.Time      `json:"startedAt"`
-	Outcome   string         `json:"outcome,omitempty"`
+	Project     string         `json:"project,omitempty"`
+	Flow        string         `json:"flow,omitempty"`
+	FlowVersion int            `json:"flowVersion,omitempty"`
+	Prompt      *commandPrompt `json:"prompt,omitempty"`
+	MergePR     int            `json:"mergePR,omitempty"`
+	MergeSHA    string         `json:"mergeSHA,omitempty"`
+	ID          string         `json:"id"`
+	Repo        string         `json:"repo"`
+	Stage       string         `json:"stage"`
+	Phase       string         `json:"phase"`
+	Column      string         `json:"column"`
+	Visit       time.Time      `json:"visit"`
+	IssuedAt    time.Time      `json:"issuedAt"`
+	StartedAt   time.Time      `json:"startedAt"`
+	Outcome     string         `json:"outcome,omitempty"`
 }
 
 func (d *dispatcher) commandStore(ctx context.Context) (*corev1.ConfigMap, error) {
@@ -65,11 +68,11 @@ func readCommand(cm *corev1.ConfigMap, id string) (*workerCommand, error) {
 	return &command, nil
 }
 
-func (d *dispatcher) issueCommand(ctx context.Context, id, repo, column string, st stage, work workState) (*workerCommand, error) {
+func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column string, st stage, work workState) (*workerCommand, error) {
 	if err := d.requireRepository(repo); err != nil {
 		return nil, err
 	}
-	if !newTicketFSM(column).Can(strings.TrimPrefix(path.Base(st.script), "stage-") + "-started") {
+	if !d.flow.ticketFSM(column).Can(strings.TrimPrefix(path.Base(st.script), "stage-") + "-started") {
 		return nil, fmt.Errorf("stage cannot start in %s", column)
 	}
 	cm, err := d.commandStore(ctx)
@@ -79,6 +82,11 @@ func (d *dispatcher) issueCommand(ctx context.Context, id, repo, column string, 
 	old, err := readCommand(cm, id)
 	if err != nil {
 		return nil, err
+	}
+	if old != nil && old.Phase != "finished" {
+		if err := d.checkCommandScope(id, old); err != nil {
+			return nil, err
+		}
 	}
 	if old != nil && old.MergePR > 0 && old.Outcome != "merge-succeeded" && old.Outcome != "merge-reverted" {
 		return nil, blocked("merge command requires verification or explicit recovery")
@@ -95,7 +103,7 @@ func (d *dispatcher) issueCommand(ctx context.Context, id, repo, column string, 
 			return nil, errWorkStarted
 		}
 	}
-	command := &workerCommand{ID: rand.Text(), Repo: repo, Stage: strings.TrimPrefix(path.Base(st.script), "stage-"), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
+	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Stage: strings.TrimPrefix(path.Base(st.script), "stage-"), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
 	command.Prompt, err = d.snapshotPrompt(ctx, id, repo, command.Stage)
 	if err != nil {
 		return nil, err
@@ -150,8 +158,8 @@ type ticketMove struct {
 	attempted bool
 }
 
-func (d *dispatcher) prepareMove(ctx context.Context, id, column, event string, expectedVisit time.Time) (*ticketMove, error) {
-	target, err := fsmEvent(ctx, newTicketFSM(column), event)
+func (d *projectDispatcher) prepareMove(ctx context.Context, id, column, event string, expectedVisit time.Time) (*ticketMove, error) {
+	target, err := fsmEvent(ctx, d.flow.ticketFSM(column), event)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +186,7 @@ func (d *dispatcher) prepareMove(ctx context.Context, id, column, event string, 
 	return &ticketMove{intent: workflowMove{Task: id, From: column, To: target, Visit: expectedVisit}, task: task}, nil
 }
 
-func (d *dispatcher) applyMove(ctx context.Context, move *ticketMove, dry bool) (bool, error) {
+func (d *projectDispatcher) applyMove(ctx context.Context, move *ticketMove, dry bool) (bool, error) {
 	intent := move.intent
 	if dry || intent.From == intent.To {
 		return true, nil
@@ -227,7 +235,7 @@ func (d *dispatcher) applyMove(ctx context.Context, move *ticketMove, dry bool) 
 	return true, nil
 }
 
-func (d *dispatcher) moveTicket(ctx context.Context, id, column, event string, expectedVisit time.Time, dry bool) (bool, error) {
+func (d *projectDispatcher) moveTicket(ctx context.Context, id, column, event string, expectedVisit time.Time, dry bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	_, generation := d.kaneoLimit.state()
@@ -277,25 +285,37 @@ func (d *dispatcher) acceptReport(ctx context.Context, report workerReport) erro
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	for {
-		err := d.acceptReportAttempt(ctx, report)
+		cm, err := d.commandStore(ctx)
+		if err != nil {
+			return err
+		}
+		command, err := readCommand(cm, report.Task)
+		if err != nil {
+			return err
+		}
+		if command == nil || command.ID != report.Command {
+			return blocked("unknown or superseded command")
+		}
+		legacy := command.Project == ""
+		scope, err := d.commandScope(report.Task, command)
+		if err != nil {
+			return err
+		}
+		err = scope.acceptReportAttempt(ctx, report, cm, command, legacy)
 		if !errors.Is(err, errKaneoObservationChanged) {
 			return err
 		}
 	}
 }
 
-func (d *dispatcher) acceptReportAttempt(ctx context.Context, report workerReport) error {
+func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report workerReport, cm *corev1.ConfigMap, command *workerCommand, legacy bool) error {
 	_, generation := d.kaneoLimit.state()
-	cm, err := d.commandStore(ctx)
-	if err != nil {
-		return err
-	}
-	command, err := readCommand(cm, report.Task)
-	if err != nil {
-		return err
-	}
-	if command == nil || command.ID != report.Command {
-		return blocked("unknown or superseded command")
+	// Preserve recovered identity before a terminal report clears the prompt.
+	// The command-store CAS guards this exact snapshot against replacement.
+	if legacy {
+		if err := d.saveCommandRecord(ctx, cm, report.Task, command); err != nil {
+			return err
+		}
 	}
 	if report.Event != "note" && report.Event != "link" && !strings.HasPrefix(report.Event, command.Stage+"-") {
 		return blocked("event does not belong to commanded stage")
@@ -368,7 +388,7 @@ func (d *dispatcher) acceptReportAttempt(ctx context.Context, report workerRepor
 			return blocked("author command requires execution; await a replacement command")
 		}
 	}
-	target, err := fsmEvent(ctx, newTicketFSM(task.Status), report.Event)
+	target, err := fsmEvent(ctx, d.flow.ticketFSM(task.Status), report.Event)
 	if err != nil {
 		return err
 	}
@@ -468,7 +488,7 @@ func (d *dispatcher) acceptReportAttempt(ctx context.Context, report workerRepor
 
 // commandWork supplements old activity receipts during rollout. The stored
 // start belongs to exactly one column visit; moving away and back invalidates it.
-func (d *dispatcher) commandWork(ctx context.Context, id string, st stage, work workState) (workState, error) {
+func (d *projectDispatcher) commandWork(ctx context.Context, id string, st stage, work workState) (workState, error) {
 	cm, err := d.commandStore(ctx)
 	if err != nil {
 		return work, err
@@ -476,6 +496,11 @@ func (d *dispatcher) commandWork(ctx context.Context, id string, st stage, work 
 	command, err := readCommand(cm, id)
 	if err != nil {
 		return work, err
+	}
+	if command != nil && command.Phase != "finished" {
+		if err := d.checkCommandScope(id, command); err != nil {
+			return work, err
+		}
 	}
 	if command != nil && command.Phase == "running" && command.Stage == strings.TrimPrefix(path.Base(st.script), "stage-") && command.Visit.Equal(work.enteredAt) && command.StartedAt.After(work.startedAt) {
 		work.startedAt = command.StartedAt
@@ -635,7 +660,7 @@ func (d *dispatcher) saveCommandRecord(ctx context.Context, cm *corev1.ConfigMap
 	return blocked("command store remained busy")
 }
 
-func (d *dispatcher) mergeVerified(ctx context.Context, id string, pr int) (bool, error) {
+func (d *projectDispatcher) mergeVerified(ctx context.Context, id string, pr int) (bool, error) {
 	cm, err := d.commandStore(ctx)
 	if err != nil {
 		return false, err
@@ -643,6 +668,13 @@ func (d *dispatcher) mergeVerified(ctx context.Context, id string, pr int) (bool
 	command, err := readCommand(cm, id)
 	if err != nil {
 		return false, err
+	}
+	// Cleared pre-upgrade records remain historical evidence; identified records
+	// must belong to this exact scope, even after completion.
+	if command != nil && (command.Project != "" || command.Flow != "" || command.FlowVersion != 0 || command.Phase != "finished") {
+		if err := d.checkCommandScope(id, command); err != nil {
+			return false, err
+		}
 	}
 	return command == nil || command.MergePR != pr || command.Outcome == "merge-succeeded", nil
 }
