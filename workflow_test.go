@@ -264,7 +264,7 @@ func TestWorkflowRejectsInvalidPlansAndRechecksAfterWake(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, state, err := loadWorkflow(ctx, f.d.workflows, "parent")
+		_, state, err := loadWorkflow(ctx, f.d.stateMaps, "parent")
 		if err != nil || state != nil || f.kaneo.puts != 0 {
 			t.Fatalf("dry run mutated state: %v", err)
 		}
@@ -307,11 +307,11 @@ func TestConcurrentActivationIssuesOnlyOneKaneoPut(t *testing.T) {
 	ctx := context.Background()
 	f := workflowFixture(t)
 	f.kaneo.tasks["parent"]["status"] = strandedColumn
-	cm, _, err := loadWorkflow(ctx, f.d.workflows, "parent")
+	cm, _, err := loadWorkflow(ctx, f.d.stateMaps, "parent")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := saveState(ctx, f.d.workflows, cm, "parent", &workflow{Phase: readyChild, Order: []string{"a", "b", "c"}}); err != nil {
+	if err := saveState(ctx, f.d.stateMaps, cm, "parent", &workflow{Phase: readyChild, Order: []string{"a", "b", "c"}}); err != nil {
 		t.Fatal(err)
 	}
 	entered, release := make(chan struct{}, 2), make(chan struct{})

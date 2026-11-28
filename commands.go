@@ -10,14 +10,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"strings"
 	"time"
 
 	"github.com/ChristopherScot/kaneo-dispatcher/internal/protocol"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const commandMap = "kaneo-commands"
@@ -43,16 +41,44 @@ type workerCommand struct {
 }
 
 func (d *dispatcher) commandStore(ctx context.Context) (*corev1.ConfigMap, error) {
-	if d.workflows == nil {
-		return nil, fmt.Errorf("command store not configured")
+	return loadStateMap(ctx, d.stateMaps, commandMap)
+}
+
+// The command store holds two kinds of key besides bare task-id command
+// records. This is the one place that layout is written down. Every
+// dispatcher version reads this store, so a new kind of key belongs in its
+// own ConfigMap, as daily promotion's do.
+const (
+	movePrefix     = "move."     // a ticket move's one-shot intent
+	revertedPrefix = "reverted." // evidence that a merge was reverted
+)
+
+func moveKey(id string) string { return movePrefix + id }
+
+// readMove is the card's last claimed move, or the zero move if none was.
+func readMove(cm *corev1.ConfigMap, id string) (workflowMove, error) {
+	var move workflowMove
+	raw := cm.Data[moveKey(id)]
+	if raw == "" {
+		return move, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cm, err := d.workflows.Get(ctx, commandMap, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: commandMap}, Data: map[string]string{}}, nil
+	if err := json.Unmarshal([]byte(raw), &move); err != nil {
+		return workflowMove{}, fmt.Errorf("%s: %w", moveKey(id), err)
 	}
-	return cm, err
+	return move, nil
+}
+
+// unresolvedFrom is true when this claimed move left column during the visit
+// the card is still on: the card never arrived, so the claim's outcome is
+// unknown and the card cannot be moved again until an operator recovers it
+// (see the README).
+func (m workflowMove) unresolvedFrom(column string, visit time.Time) bool {
+	return m.From == column && m.Visit.Equal(visit)
+}
+
+// isCommandRecord is true for keys holding a workerCommand.
+func isCommandRecord(key string) bool {
+	return !strings.HasPrefix(key, movePrefix) && !strings.HasPrefix(key, revertedPrefix)
 }
 
 func readCommand(cm *corev1.ConfigMap, id string) (*workerCommand, error) {
@@ -74,7 +100,7 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 	if err := d.requireRepository(repo); err != nil {
 		return nil, err
 	}
-	if !d.flow.ticketFSM(column).Can(strings.TrimPrefix(path.Base(st.script), "stage-") + "-started") {
+	if !d.flow.ticketFSM(column).Can(st.name() + "-started") {
 		return nil, fmt.Errorf("stage cannot start in %s", column)
 	}
 	cm, err := d.commandStore(ctx)
@@ -105,7 +131,7 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 			return nil, errWorkStarted
 		}
 	}
-	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Stage: strings.TrimPrefix(path.Base(st.script), "stage-"), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
+	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Stage: st.name(), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
 	command.Prompt, err = d.snapshotPrompt(ctx, id, repo, command.Stage)
 	if err != nil {
 		return nil, err
@@ -175,7 +201,7 @@ func (d *projectDispatcher) prepareMove(ctx context.Context, id, column, event s
 	if task["id"] != id || task["projectId"] != d.project || task["status"] != column {
 		return nil, errCardChanged
 	}
-	work, err := d.taskWork(ctx, id, stage{})
+	work, err := d.cardHistory(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -200,15 +226,13 @@ func (d *projectDispatcher) applyMove(ctx context.Context, move *ticketMove, dry
 	if err != nil {
 		return false, err
 	}
-	var previous workflowMove
-	key := "move." + intent.Task
-	if raw := cm.Data[key]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &previous); err != nil {
-			return false, err
-		}
-		if previous.From == intent.From && previous.Visit.Equal(intent.Visit) {
-			return false, blocked("previous move of %s has an uncertain outcome", intent.Task)
-		}
+	key := moveKey(intent.Task)
+	previous, err := readMove(cm, intent.Task)
+	if err != nil {
+		return false, err
+	}
+	if previous.unresolvedFrom(intent.From, intent.Visit) {
+		return false, blocked("previous move of %s has an uncertain outcome", intent.Task)
 	}
 	if err := d.saveCommandRecord(ctx, cm, key, &intent); err != nil {
 		return false, err
@@ -334,7 +358,7 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	if err != nil {
 		return err
 	}
-	work, err := d.taskWork(ctx, report.Task, stage{})
+	work, err := d.cardHistory(ctx, report.Task)
 	if err != nil {
 		return err
 	}
@@ -460,7 +484,7 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	if err != nil {
 		return err
 	}
-	work, err = d.taskWork(ctx, report.Task, stage{})
+	work, err = d.cardHistory(ctx, report.Task)
 	if err != nil {
 		return err
 	}
@@ -507,7 +531,7 @@ func (d *projectDispatcher) commandWork(ctx context.Context, id string, st stage
 			return work, err
 		}
 	}
-	if command != nil && command.Phase == "running" && command.Stage == strings.TrimPrefix(path.Base(st.script), "stage-") && command.Visit.Equal(work.enteredAt) && command.StartedAt.After(work.startedAt) {
+	if command != nil && command.Phase == "running" && command.Stage == st.name() && command.Visit.Equal(work.enteredAt) && command.StartedAt.After(work.startedAt) {
 		work.startedAt = command.StartedAt
 	}
 	return work, nil
@@ -583,7 +607,7 @@ func (d *dispatcher) authorizeGitHub(ctx context.Context, cm *corev1.ConfigMap, 
 		if command.MergePR != pr.Number || command.MergeSHA != report.SHA {
 			return blocked("merge was not authorized by this command")
 		}
-		return d.saveCommandRecord(ctx, cm, "reverted."+report.Task, pr.Number, report.Task)
+		return d.saveCommandRecord(ctx, cm, revertedPrefix+report.Task, pr.Number, report.Task)
 	}
 	command.MergePR, command.MergeSHA = pr.Number, report.SHA
 	return d.saveCommandRecord(ctx, cm, report.Task, command)
@@ -606,7 +630,7 @@ func (d *dispatcher) recordRevert(ctx context.Context, cm *corev1.ConfigMap, rep
 	if revert.Number != report.RevertPR || revert.MergedAt == nil || revert.Base.Ref != original.Base.Ref || !strings.EqualFold(revert.Base.Repo.FullName, command.Repo) || !strings.HasPrefix(revert.Body, fmt.Sprintf("Reverts #%d.", original.Number)) {
 		return blocked("revert is not a merged correction of this PR")
 	}
-	return d.saveCommandRecord(ctx, cm, "reverted."+report.Task, original.Number, report.Task)
+	return d.saveCommandRecord(ctx, cm, revertedPrefix+report.Task, original.Number, report.Task)
 }
 
 // Retry metadata conflicts caused by other cards, never side effects. A change
@@ -643,7 +667,7 @@ func (d *dispatcher) saveCommandRecord(ctx context.Context, cm *corev1.ConfigMap
 			return blocked("command store exceeds safe budget; archive finished records")
 		}
 		copy := cm.DeepCopy()
-		err = saveState(ctx, d.workflows, copy, key, value)
+		err = saveState(ctx, d.stateMaps, copy, key, value)
 		if err == nil {
 			*original = *copy
 			return nil

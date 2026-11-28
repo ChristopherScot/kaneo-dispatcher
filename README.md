@@ -42,7 +42,7 @@ step with the column graph written down in
 `POST /reconcile`, behind the same signature, checks active and human-review
 cards for a merged PR and moves them to Done. It uses the newest matching
 same-repository PR, re-reads the card before updating, and verifies the result.
-Backlog and Done remain untouched. Kaneo has no conditional update operation;
+Done is never left, and Backlog is left only by the daily promotion below. Kaneo has no conditional update operation;
 a concurrent edit between the final read and PUT can still be overwritten.
 
 Workers execute only dispatcher-issued commands. They report to the synchronous
@@ -181,7 +181,8 @@ change with this policy.
 Status webhooks, worker completion reports, and the five-minute reconciler all
 select from the same queues across configured projects. Each worker stage has one slot. Eligible
 cards are selected **Urgent → High → Medium → Low → No priority**, with FIFO
-within each priority. FIFO uses the latest status-change timestamp, or creation
+within each priority. A priority the dispatcher does not recognise queues after
+No priority instead of stopping the sweep. FIFO uses the latest status-change timestamp, or creation
 time for a card created directly in its current column. Equal timestamps use
 raw task ID as a deterministic tie-breaker; board position and webhook delivery
 order do not affect selection.
@@ -214,6 +215,82 @@ resuming unfinished work. Unmerged human-review cards remain parked. Busy
 workers are reported as skipped, and failed launches as errors.
 `POST /reconcile?dry` performs reads only and reports the next selected cards.
 The `kaneo-reconcile` CronJob remains the caller.
+
+## Daily backlog promotion
+
+`POST /promote`, behind the same signature as `/reconcile`, moves at most one
+backlog card to To Do per UTC day. The `kaneo-promote` CronJob in `claude-pods/`
+calls it once a day; the schedule is the on/off switch. A pass promotes only
+when all of these hold, in this order, so the pods are woken only when a card
+could move:
+
+1. No stage holds an unacknowledged, transitional or unverified-merge command.
+   An unreadable command record is an error, not a hold.
+2. To Do, In Progress, In Review and Mergeable are empty on every configured
+   board, since the boards share the session pods. Needs Human Review and Done
+   do not count: nothing is running there.
+3. No promotion has been claimed today.
+4. A backlog card qualifies: its Kaneo history shows it never moved past To Do,
+   no earlier move of it out of Backlog is unresolved, it passes the launch gate
+   (not `workflow:manual`, no unmet dependency, not a workflow parent or child),
+   and it has exactly one in-scope `repo:` label. `author-failed` returns cards
+   to Backlog, and this rule stops a failing card being retried daily; dragging
+   it to To Do still retries it. A card sent back before work started is
+   eligible again. "Past To Do" is the flow's column order; a move whose
+   destination Kaneo did not record, or into a column the flow does not know,
+   counts. Kaneo (v2.48.0) returns a task's full history when no limit is
+   requested, and the dispatcher requests none; recheck this when upgrading
+   Kaneo, since a truncated history would make a worked card look fresh. A card with an unresolved move is logged at
+   Error and passed over, so it cannot hold every later day.
+5. Every session pod's lock is free, after waking the set.
+6. The work account has more than `AUTOPROMOTE_MIN_REMAINING` (required; set in
+   `config.yaml`) of both its five-hour and seven-day windows left, compared in
+   whole basis points.
+
+Cards are checked one priority at a time, highest first. Within a priority,
+each card's history is read once, which rules out worked cards and gives the
+FIFO order; the remaining checks then run oldest first and stop at the first
+card that passes. Lower priorities cost no Kaneo reads on a day a higher one
+has an eligible card. The chosen card
+is the first across all configured boards by the same Urgent → No priority,
+oldest-first order the stage queues use, and moves through `backlog-promoted`.
+The author then picks it up through the ordinary webhook and sweep path.
+
+Waking and probing take minutes, so checks 1 and 2, and the chosen card's
+launch gate and label, are read again just before the move; the pods' locks reflect the moment they were probed. The pass then
+claims the day, read at that moment, together with the chosen card, in the
+`kaneo-promotion` ConfigMap through a resourceVersion-conditional write. A
+claim never moves the day backwards, so a replica whose clock lags just past
+midnight cannot free today for a second promotion. A
+second trigger - a manual Job, a second replica during a rollout - holds instead
+of promoting another card. A claim whose move then fails, or whose card someone
+moved meanwhile, still counts; tomorrow is the retry. Kaneo has no conditional
+writes, so a card dragged in during the final milliseconds can still land
+beside the promoted one; the stage queue runs both in turn.
+
+`kaneo-promotion` holds only that claim. It is not a key in `kaneo-commands`
+because every dispatcher version reads the command store as commands, and older
+replicas must never meet a key they cannot read. Whether a card was worked is
+not stored by the dispatcher at all: Kaneo's history is the record, so archiving
+`kaneo-commands` or rolling back the dispatcher cannot change it.
+
+Usage is read by `usage.sh` in the author pod: a one-line Haiku request through
+Claude Code with the work token, whose `rate_limit_event` reports both windows'
+utilization. A raw Messages API call with the subscription token is refused, so
+the dispatcher holds no Claude credential. The event format is undocumented;
+a probe that fails, omits a window or reports a share outside 0-1 is an error
+and nothing is promoted, so a format change shows up as daily
+`promotion failed` lines carrying the probe's own error output. The reading covers everything on the account,
+interactive sessions included. The probe costs a fraction of a cent of cached
+system prompt (about $0.003 measured).
+
+`POST /promote` answers 202 with the body `promotion accepted`, which the
+CronJob checks: a dispatcher from before promotion also answers any POST with
+202, through its webhook route, and does nothing. Every outcome is one
+`promoted`, `promotion held` (with a reason) or `promotion failed` log line
+carrying the two utilizations. `?dry` wakes the pods and reads usage but
+neither claims the day nor moves anything; its `promoted` line, marked
+`dry_run=true`, names the card it would have chosen.
 
 ## Dispatcher-owned prompts
 
@@ -571,6 +648,8 @@ queue.go       priority/FIFO ordering and durable stage admission
 launch.sh      detached launch and worker acceptance handshake
 http.go        authenticated JSON requests and response validation
 reconcile.go   the sweep, and the GitHub questions it asks
+promote.go     the daily backlog promotion and its gates
+usage.go       the work account's usage, from usage.sh in a session pod
 workflow.go    dependency gates and durable sequential parent queues
 workflow_fsm.go looplab/fsm transition table, also used by make graph
 kube.go        exec and the StatefulSet wake through the API server,

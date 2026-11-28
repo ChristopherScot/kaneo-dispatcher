@@ -15,6 +15,7 @@ var ticketColumns = []string{"backlog", "to-do", "in-progress", "in-review", "me
 func newTicketFSM(initial string) *fsm.FSM {
 	return fsm.NewFSM(initial, fsm.Events{
 		{Name: "child-queued", Src: []string{"backlog"}, Dst: "to-do"},
+		{Name: "backlog-promoted", Src: []string{"backlog"}, Dst: "to-do"},
 		{Name: "parent-started", Src: []string{"to-do"}, Dst: "in-progress"},
 		{Name: "parent-completed", Src: []string{"in-progress"}, Dst: "done"},
 		{Name: "author-started", Src: []string{"to-do", "in-progress"}, Dst: "in-progress"},

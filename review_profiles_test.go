@@ -51,6 +51,7 @@ func TestReviewProfileValidation(t *testing.T) {
 func TestStartupRejectsUnknownReviewProfile(t *testing.T) {
 	t.Setenv("KANEO_WEBHOOK_SECRET", "test")
 	t.Setenv("KANEO_API_KEY", "test")
+	t.Setenv("AUTOPROMOTE_MIN_REMAINING", "0.5")
 	t.Setenv("KANEO_PROJECT_ID", "")
 	t.Setenv("KANEO_PROJECTS", `[{"id":"proj","reviewProfile":"missing"}]`)
 	_, err := fromEnv()
@@ -141,7 +142,7 @@ func TestReviewProfileSnapshotSurvivesReconfigurationAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacement := &dispatcher{owner: f.d.owner, apiKey: f.d.apiKey, workflows: f.d.workflows, kaneoURL: f.d.kaneoURL, githubURL: f.d.githubURL, client: f.d.client, ghToken: f.d.ghToken, branchPrefix: f.d.branchPrefix, projects: []projectConfig{{ID: "proj", Flow: "default", ReviewProfile: "general"}}, reviewProfiles: profiles}
+	replacement := &dispatcher{owner: f.d.owner, apiKey: f.d.apiKey, stateMaps: f.d.stateMaps, kaneoURL: f.d.kaneoURL, githubURL: f.d.githubURL, client: f.d.client, ghToken: f.d.ghToken, branchPrefix: f.d.branchPrefix, projects: []projectConfig{{ID: "proj", Flow: "default", ReviewProfile: "general"}}, reviewProfiles: profiles}
 	raw, err := json.Marshal(protocol.Request{Version: 1, Task: "t1", Command: command.ID})
 	if err != nil {
 		t.Fatal(err)

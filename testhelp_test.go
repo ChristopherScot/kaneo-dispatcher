@@ -160,9 +160,23 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(out)
 	case strings.HasPrefix(r.URL.Path, "/api/activity/"):
 		id := strings.TrimPrefix(r.URL.Path, "/api/activity/")
-		acts := s.activity[id]
-		if acts == nil {
-			acts = []map[string]string{}
+		// Entries are flat strings; oldStatus/newStatus are served the way
+		// Kaneo stores them, as eventData.
+		acts := []map[string]any{}
+		for _, entry := range s.activity[id] {
+			act := map[string]any{}
+			event := map[string]string{}
+			for k, v := range entry {
+				if k == "oldStatus" || k == "newStatus" {
+					event[k] = v
+				} else {
+					act[k] = v
+				}
+			}
+			if len(event) > 0 {
+				act["eventData"] = event
+			}
+			acts = append(acts, act)
 		}
 		_ = json.NewEncoder(w).Encode(acts)
 	case strings.HasPrefix(r.URL.Path, "/api/task/tasks/"):
@@ -203,8 +217,10 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, err.Error(), 400)
 				return
 			}
+			oldStatus, _ := s.tasks[id]["status"].(string)
+			newStatus, _ := task["status"].(string)
 			s.tasks[id] = task
-			s.activity[id] = append(s.activity[id], map[string]string{"type": "status_changed", "createdAt": time.Now().UTC().Format(time.RFC3339Nano)})
+			s.activity[id] = append(s.activity[id], map[string]string{"type": "status_changed", "createdAt": time.Now().UTC().Format(time.RFC3339Nano), "oldStatus": oldStatus, "newStatus": newStatus})
 		}
 		_ = json.NewEncoder(w).Encode(s.tasks[id])
 
@@ -333,7 +349,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	shared := &dispatcher{
 		reviewProfiles: profiles,
-		workflows:      workflowStore(t),
+		stateMaps:      workflowStore(t),
 		owner:          "TestOwner",
 		branchPrefix:   "fix/",
 		projects:       []projectConfig{{ID: "proj", Flow: "default"}},

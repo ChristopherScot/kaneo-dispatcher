@@ -29,6 +29,9 @@ env:
     NIGHTLY_OWNER: ChristopherScot
     RECONCILE_STALE: 4h
     RECONCILE_UNCLAIMED: 15m
+    # Daily backlog promotion needs more than this share of both the work
+    # account's five-hour and seven-day windows left.
+    AUTOPROMOTE_MIN_REMAINING: "0.5"
     # In-cluster Service, not the ingress: cluster DNS does not resolve
     # *.home.chrisscotmartin.com. The webhook payload carries no labels,
     # so the repo: label is read back from this API.

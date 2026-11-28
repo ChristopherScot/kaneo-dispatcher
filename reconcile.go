@@ -240,20 +240,10 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 	if err != nil {
 		return cardResult{}, err
 	}
-	since := work.enteredAt
-	if since.IsZero() {
-		// No recorded move means the card was created straight into this
-		// column and never moved, so no webhook ever fired for it. Treat
-		// creation as the clock.
-		if c.CreatedAt == "" {
-			return cardResult{}, fmt.Errorf("no recorded move and no createdAt, so nothing dates it")
-		}
-		since, err = time.Parse(time.RFC3339Nano, c.CreatedAt)
-		if err != nil {
-			return cardResult{}, fmt.Errorf("createdAt %q: %w", c.CreatedAt, err)
-		}
+	since, err := work.clock(c)
+	if err != nil {
+		return cardResult{}, err
 	}
-	enteredAt := since
 	delay := time.Duration(0)
 	if column == strandedColumn {
 		delay = d.unclaimed
@@ -269,12 +259,11 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 	// The stage owns resume/rework policy. A PR or integration status may
 	// exist even though its corresponding board transition never happened.
 	line := fmt.Sprintf("%s (%s, %dh)", c.name(), column, int(age.Hours()))
-	priority, err := priorityRank(c.Priority)
+	entry, err := d.queueEntry(c, column, st, repo, work, line)
 	if err != nil {
 		return cardResult{}, err
 	}
-	c.queueVisit = &work.enteredAt
-	*queue = append(*queue, queuedCard{scope: d, card: c, column: column, stage: st, repo: repo, enteredAt: enteredAt, priority: priority, detail: line})
+	*queue = append(*queue, entry)
 	return cardResult{}, nil
 }
 
@@ -285,13 +274,48 @@ const workStartedPrefix = "Work started: "
 type workState struct {
 	enteredAt time.Time
 	startedAt time.Time
+	// destinations is every column the card was ever moved into, from
+	// Kaneo's own history: Kaneo returns a task's full feed when no limit is
+	// asked for, and none is. "" stands for a move whose destination Kaneo
+	// did not record. What a destination means is the flow's business; see
+	// dispatchFlow.workedBefore.
+	destinations []string
 }
 
+// cardHistory is the card's latest column visit and every column it was
+// moved into, without any stage's start.
+func (d *dispatcher) cardHistory(ctx context.Context, id string) (workState, error) {
+	return d.taskWork(ctx, id, stage{})
+}
+
+// clock is when the card entered its current column, the FIFO key every
+// queue sorts by. No recorded move means the card was created straight into
+// this column and never moved, so no webhook ever fired for it: creation is
+// the clock.
+func (w workState) clock(c card) (time.Time, error) {
+	if !w.enteredAt.IsZero() {
+		return w.enteredAt, nil
+	}
+	if c.CreatedAt == "" {
+		return time.Time{}, fmt.Errorf("no recorded move and no createdAt, so nothing dates it")
+	}
+	at, err := time.Parse(time.RFC3339Nano, c.CreatedAt)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("createdAt %q: %w", c.CreatedAt, err)
+	}
+	return at, nil
+}
+
+// taskWork reads a card's latest column visit and, for a stage, the latest
+// start of that stage within the visit. cardHistory is the stage-free read.
 func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workState, error) {
 	var acts []struct {
 		Type      string `json:"type"`
 		CreatedAt string `json:"createdAt"`
 		Content   string `json:"content"`
+		EventData *struct {
+			NewStatus string `json:"newStatus"`
+		} `json:"eventData"`
 	}
 	var work workState
 	if err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts); err != nil {
@@ -300,7 +324,7 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 	marker := workStartedPrefix + path.Base(st.script)
 	for _, a := range acts {
 		moved := a.Type == "status_changed"
-		started := a.Type == "comment" && a.Content == marker
+		started := st.script != "" && a.Type == "comment" && a.Content == marker
 		if !moved && !started {
 			continue
 		}
@@ -310,6 +334,13 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 		}
 		if moved && at.After(work.enteredAt) {
 			work.enteredAt = at
+		}
+		if moved {
+			destination := ""
+			if a.EventData != nil {
+				destination = a.EventData.NewStatus
+			}
+			work.destinations = append(work.destinations, destination)
 		}
 		if started && at.After(work.startedAt) {
 			work.startedAt = at
@@ -413,7 +444,7 @@ func (d *projectDispatcher) completeMergedTask(ctx context.Context, id, column s
 	if done != 1 {
 		return false, fmt.Errorf("project must have exactly one Done column")
 	}
-	work, err := d.taskWork(ctx, id, stage{})
+	work, err := d.cardHistory(ctx, id)
 	if err != nil {
 		return false, err
 	}

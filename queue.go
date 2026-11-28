@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"fmt"
 	"strings"
 	"time"
 
@@ -20,20 +19,35 @@ type queuedCard struct {
 	detail    string
 }
 
-func priorityRank(priority string) (int, error) {
+// queueEntry is how a card on a board becomes a candidate in any queue: its
+// priority, its FIFO clock, and the column visit a later move or launch must
+// still find. It fails only when nothing dates the card (see workState.clock).
+func (d *projectDispatcher) queueEntry(c card, column string, st stage, repo string, work workState, detail string) (queuedCard, error) {
+	entered, err := work.clock(c)
+	if err != nil {
+		return queuedCard{}, err
+	}
+	c.queueVisit = &work.enteredAt
+	return queuedCard{scope: d, card: c, column: column, stage: st, repo: repo, enteredAt: entered, priority: priorityRank(c.Priority), detail: detail}, nil
+}
+
+// priorityRank orders cards, lowest rank first. A priority Kaneo adds later,
+// or a typo, queues behind everything else rather than holding the card or
+// the whole queue.
+func priorityRank(priority string) int {
 	switch priority {
 	case "urgent":
-		return 0, nil
+		return 0
 	case "high":
-		return 1, nil
+		return 1
 	case "medium":
-		return 2, nil
+		return 2
 	case "low":
-		return 3, nil
+		return 3
 	case "", "no-priority":
-		return 4, nil
+		return 4
 	default:
-		return 0, fmt.Errorf("unknown priority %q", priority)
+		return 5
 	}
 }
 
@@ -50,7 +64,7 @@ func compareQueuedCards(a, b queuedCard) int {
 // Unacknowledged commands reserve their stage across dispatcher restarts and overlapping replicas.
 func (d *dispatcher) stageAvailable(cm *corev1.ConfigMap, id, stage string) error {
 	for key := range cm.Data {
-		if key == id || strings.HasPrefix(key, "move.") || strings.HasPrefix(key, "reverted.") {
+		if key == id || !isCommandRecord(key) {
 			continue
 		}
 		command, err := readCommand(cm, key)

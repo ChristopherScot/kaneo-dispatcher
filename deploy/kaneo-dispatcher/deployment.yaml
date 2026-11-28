@@ -62,6 +62,8 @@ spec:
           env:
             - name: PORT
               value: "8080"
+            - name: AUTOPROMOTE_MIN_REMAINING
+              value: "0.5"
             - name: DISPATCH_NS
               value: "claude-pods"
             - name: KANEO_API_URL

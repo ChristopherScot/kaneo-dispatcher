@@ -35,17 +35,20 @@ const sessionSet = "claude-session"
 // the pod first to pick a container, this names the pod and lets the API
 // server pick. The wake needs `get` on the StatefulSet and `get`+`update`
 // on its scale subresource; rbac.yaml grants exactly that, by name.
-func newPodClient(ns string) (execer, waker, typedcorev1.ConfigMapInterface, error) {
+//
+// The usage probe is the one exec whose output matters; it reuses the same
+// stream with a bounded stdout instead of a second exec path.
+func newPodClient(ns string) (podClient, error) {
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("in-cluster config: %w", err)
+		return podClient{}, fmt.Errorf("in-cluster config: %w", err)
 	}
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return nil, nil, nil, err
+		return podClient{}, err
 	}
 
-	exec := func(ctx context.Context, pod string, argv []string) (int, error) {
+	var run streamExec = func(ctx context.Context, pod string, argv []string, stdout, stderr io.Writer) (int, error) {
 		req := cs.CoreV1().RESTClient().Post().
 			Resource("pods").Namespace(ns).Name(pod).SubResource("exec").
 			VersionedParams(&corev1.PodExecOptions{
@@ -57,9 +60,7 @@ func newPodClient(ns string) (execer, waker, typedcorev1.ConfigMapInterface, err
 		if err != nil {
 			return 0, err
 		}
-		// Output is discarded, as kubectl's was: what matters is the exit
-		// code, and a launched run redirects its own output anyway.
-		err = ex.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: io.Discard, Stderr: io.Discard})
+		err = ex.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: stdout, Stderr: stderr})
 		// The interface rather than the concrete CodeExitError, so this
 		// keeps matching whether the library returns it by value or by
 		// pointer. A non-zero exit is an answer, not a failure to ask.
@@ -69,11 +70,28 @@ func newPodClient(ns string) (execer, waker, typedcorev1.ConfigMapInterface, err
 		}
 		return 0, err
 	}
+	// Output is discarded, as kubectl's was: what matters is the exit
+	// code, and a launched run redirects its own output anyway.
+	exec := func(ctx context.Context, pod string, argv []string) (int, error) {
+		return run(ctx, pod, argv, io.Discard, io.Discard)
+	}
+	usage := func(ctx context.Context, pod string) (claudeUsage, error) {
+		return readUsage(ctx, pod, run)
+	}
 
 	wake := func(ctx context.Context) error {
 		return wakeSet(ctx, cs.AppsV1().StatefulSets(ns), int32(wakeReplicas()))
 	}
-	return exec, wake, cs.CoreV1().ConfigMaps(ns), nil
+	return podClient{exec: exec, wake: wake, usage: usage, maps: cs.CoreV1().ConfigMaps(ns)}, nil
+}
+
+// podClient is everything the dispatcher reaches in the cluster: the
+// session pods, and the runtime ConfigMaps beside them.
+type podClient struct {
+	exec  execer
+	wake  waker
+	usage usageReader
+	maps  typedcorev1.ConfigMapInterface
 }
 
 const (
