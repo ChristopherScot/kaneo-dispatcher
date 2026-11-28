@@ -228,19 +228,26 @@ could move:
    do not count: nothing is running there.
 3. No promotion has been claimed today.
 4. A backlog card qualifies: its Kaneo history shows it never moved past To Do,
-   it passes the launch gate (not `workflow:manual`, no unmet dependency, not a
-   workflow parent or child), and it has exactly one in-scope `repo:` label.
-   `author-failed` returns cards to Backlog, and this rule stops a failing card
-   being retried daily; dragging it to To Do still retries it. A card sent back
-   before work started is eligible again. A move whose destination Kaneo did not
-   record counts as having gone past To Do.
+   no earlier move of it out of Backlog is unresolved, it passes the launch gate
+   (not `workflow:manual`, no unmet dependency, not a workflow parent or child),
+   and it has exactly one in-scope `repo:` label. `author-failed` returns cards
+   to Backlog, and this rule stops a failing card being retried daily; dragging
+   it to To Do still retries it. A card sent back before work started is
+   eligible again. "Past To Do" is the flow's column order; a move whose
+   destination Kaneo did not record, or into a column the flow does not know,
+   counts. Kaneo returns a task's full history when no limit is requested, and
+   the dispatcher requests none. A card with an unresolved move is logged at
+   Error and passed over, so it cannot hold every later day.
 5. Every session pod's lock is free, after waking the set.
 6. The work account has more than `AUTOPROMOTE_MIN_REMAINING` (required; set in
    `config.yaml`) of both its five-hour and seven-day windows left, compared in
    whole basis points.
 
-Cards are checked one priority at a time, highest first, so lower priorities
-cost no Kaneo reads on a day a higher one has an eligible card. The chosen card
+Cards are checked one priority at a time, highest first. Within a priority,
+each card's history is read once, which rules out worked cards and gives the
+FIFO order; the remaining checks then run oldest first and stop at the first
+card that passes. Lower priorities cost no Kaneo reads on a day a higher one
+has an eligible card. The chosen card
 is the first across all configured boards by the same Urgent → No priority,
 oldest-first order the stage queues use, and moves through `backlog-promoted`.
 The author then picks it up through the ordinary webhook and sweep path.
@@ -249,6 +256,8 @@ Waking and probing take minutes, so checks 1 and 2 are read again just before
 the move; the pods' locks reflect the moment they were probed. The pass then
 claims the day, read at that moment, together with the chosen card, in the
 `kaneo-promotion` ConfigMap through a resourceVersion-conditional write. A
+claim never moves the day backwards, so a replica whose clock lags just past
+midnight cannot free today for a second promotion. A
 second trigger - a manual Job, a second replica during a rollout - holds instead
 of promoting another card. A claim whose move then fails, or whose card someone
 moved meanwhile, still counts; tomorrow is the retry. Kaneo has no conditional
@@ -267,7 +276,7 @@ utilization. A raw Messages API call with the subscription token is refused, so
 the dispatcher holds no Claude credential. The event format is undocumented;
 a probe that fails, omits a window or reports a share outside 0-1 is an error
 and nothing is promoted, so a format change shows up as daily
-`promotion failed` lines. The reading covers everything on the account,
+`promotion failed` lines carrying the probe's own error output. The reading covers everything on the account,
 interactive sessions included. The probe costs a fraction of a cent of cached
 system prompt (about $0.003 measured).
 

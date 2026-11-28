@@ -41,7 +41,7 @@ type workerCommand struct {
 }
 
 func (d *dispatcher) commandStore(ctx context.Context) (*corev1.ConfigMap, error) {
-	return loadStateMap(ctx, d.maps, commandMap)
+	return loadStateMap(ctx, d.stateMaps, commandMap)
 }
 
 // The command store holds two kinds of key besides bare task-id command
@@ -54,6 +54,27 @@ const (
 )
 
 func moveKey(id string) string { return movePrefix + id }
+
+// readMove is the card's last claimed move, or the zero move if none was.
+func readMove(cm *corev1.ConfigMap, id string) (workflowMove, error) {
+	var move workflowMove
+	raw := cm.Data[moveKey(id)]
+	if raw == "" {
+		return move, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &move); err != nil {
+		return workflowMove{}, fmt.Errorf("%s: %w", moveKey(id), err)
+	}
+	return move, nil
+}
+
+// unresolvedFrom is true when this claimed move left column during the visit
+// the card is still on: the card never arrived, so the claim's outcome is
+// unknown and the card cannot be moved again until an operator recovers it
+// (see the README).
+func (m workflowMove) unresolvedFrom(column string, visit time.Time) bool {
+	return m.From == column && m.Visit.Equal(visit)
+}
 
 // isCommandRecord is true for keys holding a workerCommand.
 func isCommandRecord(key string) bool {
@@ -205,15 +226,13 @@ func (d *projectDispatcher) applyMove(ctx context.Context, move *ticketMove, dry
 	if err != nil {
 		return false, err
 	}
-	var previous workflowMove
 	key := moveKey(intent.Task)
-	if raw := cm.Data[key]; raw != "" {
-		if err := json.Unmarshal([]byte(raw), &previous); err != nil {
-			return false, err
-		}
-		if previous.From == intent.From && previous.Visit.Equal(intent.Visit) {
-			return false, blocked("previous move of %s has an uncertain outcome", intent.Task)
-		}
+	previous, err := readMove(cm, intent.Task)
+	if err != nil {
+		return false, err
+	}
+	if previous.unresolvedFrom(intent.From, intent.Visit) {
+		return false, blocked("previous move of %s has an uncertain outcome", intent.Task)
 	}
 	if err := d.saveCommandRecord(ctx, cm, key, &intent); err != nil {
 		return false, err
@@ -648,7 +667,7 @@ func (d *dispatcher) saveCommandRecord(ctx context.Context, cm *corev1.ConfigMap
 			return blocked("command store exceeds safe budget; archive finished records")
 		}
 		copy := cm.DeepCopy()
-		err = saveState(ctx, d.maps, copy, key, value)
+		err = saveState(ctx, d.stateMaps, copy, key, value)
 		if err == nil {
 			*original = *copy
 			return nil

@@ -244,7 +244,6 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 	if err != nil {
 		return cardResult{}, err
 	}
-	enteredAt := since
 	delay := time.Duration(0)
 	if column == strandedColumn {
 		delay = d.unclaimed
@@ -260,7 +259,11 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 	// The stage owns resume/rework policy. A PR or integration status may
 	// exist even though its corresponding board transition never happened.
 	line := fmt.Sprintf("%s (%s, %dh)", c.name(), column, int(age.Hours()))
-	*queue = append(*queue, d.queueEntry(c, column, st, repo, work, enteredAt, line))
+	entry, err := d.queueEntry(c, column, st, repo, work, line)
+	if err != nil {
+		return cardResult{}, err
+	}
+	*queue = append(*queue, entry)
 	return cardResult{}, nil
 }
 
@@ -271,15 +274,16 @@ const workStartedPrefix = "Work started: "
 type workState struct {
 	enteredAt time.Time
 	startedAt time.Time
-	// pastToDo is true once the card has ever moved into a column beyond
-	// To Do, which only work or a human's deliberate drag puts it in. Read
-	// from Kaneo's own history, so nothing the dispatcher stores or prunes
-	// can change it. A move whose destination Kaneo did not record counts.
-	pastToDo bool
+	// destinations is every column the card was ever moved into, from
+	// Kaneo's own history: Kaneo returns a task's full feed when no limit is
+	// asked for, and none is. "" stands for a move whose destination Kaneo
+	// did not record. What a destination means is the flow's business; see
+	// dispatchFlow.workedBefore.
+	destinations []string
 }
 
-// cardHistory is the card's latest column visit and whether it has ever
-// moved past To Do, without any stage's start.
+// cardHistory is the card's latest column visit and every column it was
+// moved into, without any stage's start.
 func (d *dispatcher) cardHistory(ctx context.Context, id string) (workState, error) {
 	return d.taskWork(ctx, id, stage{})
 }
@@ -331,8 +335,12 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 		if moved && at.After(work.enteredAt) {
 			work.enteredAt = at
 		}
-		if moved && (a.EventData == nil || (a.EventData.NewStatus != backlogColumn && a.EventData.NewStatus != authorColumn)) {
-			work.pastToDo = true
+		if moved {
+			destination := ""
+			if a.EventData != nil {
+				destination = a.EventData.NewStatus
+			}
+			work.destinations = append(work.destinations, destination)
 		}
 		if started && at.After(work.startedAt) {
 			work.startedAt = at

@@ -142,7 +142,7 @@ func TestReviewProfileSnapshotSurvivesReconfigurationAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	replacement := &dispatcher{owner: f.d.owner, apiKey: f.d.apiKey, maps: f.d.maps, kaneoURL: f.d.kaneoURL, githubURL: f.d.githubURL, client: f.d.client, ghToken: f.d.ghToken, branchPrefix: f.d.branchPrefix, projects: []projectConfig{{ID: "proj", Flow: "default", ReviewProfile: "general"}}, reviewProfiles: profiles}
+	replacement := &dispatcher{owner: f.d.owner, apiKey: f.d.apiKey, stateMaps: f.d.stateMaps, kaneoURL: f.d.kaneoURL, githubURL: f.d.githubURL, client: f.d.client, ghToken: f.d.ghToken, branchPrefix: f.d.branchPrefix, projects: []projectConfig{{ID: "proj", Flow: "default", ReviewProfile: "general"}}, reviewProfiles: profiles}
 	raw, err := json.Marshal(protocol.Request{Version: 1, Task: "t1", Command: command.ID})
 	if err != nil {
 		t.Fatal(err)

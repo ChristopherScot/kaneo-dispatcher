@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/util/retry"
 )
 
 const workflowMap = "kaneo-workflows"
@@ -375,8 +376,6 @@ func loadWorkflow(ctx context.Context, maps typedcorev1.ConfigMapInterface, pare
 	return cm, &state, nil
 }
 
-// Kubernetes resourceVersion is the compare-and-swap. Conflicts stop this
-// attempt before touching Kaneo; the next webhook/sweep reads the winner.
 // loadStateMap reads one of the dispatcher's runtime ConfigMaps. A map that
 // does not exist yet reads as empty; the first save creates it.
 func loadStateMap(ctx context.Context, maps typedcorev1.ConfigMapInterface, name string) (*corev1.ConfigMap, error) {
@@ -402,7 +401,8 @@ type stateWrite struct {
 // named map, retrying the read and the decision when another writer got
 // there first. An error from decide ends the update with nothing written.
 func updateStateMap(ctx context.Context, maps typedcorev1.ConfigMapInterface, name string, decide func(*corev1.ConfigMap) (stateWrite, error)) error {
-	for range 5 {
+	lostRace := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }
+	return retry.OnError(retry.DefaultBackoff, lostRace, func() error {
 		cm, err := loadStateMap(ctx, maps, name)
 		if err != nil {
 			return err
@@ -411,15 +411,15 @@ func updateStateMap(ctx context.Context, maps typedcorev1.ConfigMapInterface, na
 		if err != nil {
 			return err
 		}
-		err = saveState(ctx, maps, cm, write.key, write.value)
-		if !apierrors.IsConflict(err) && !apierrors.IsAlreadyExists(err) {
-			return err
-		}
-	}
-	return fmt.Errorf("%s remained busy", name)
+		return saveState(ctx, maps, cm, write.key, write.value)
+	})
 }
 
-func saveState(ctx context.Context, maps typedcorev1.ConfigMapInterface, cm *corev1.ConfigMap, parent string, state any) error {
+// saveState writes one key of a runtime ConfigMap. Kubernetes
+// resourceVersion is the compare-and-swap: a conflict stops this attempt
+// before anything touches Kaneo, and the next webhook or sweep reads the
+// winner.
+func saveState(ctx context.Context, maps typedcorev1.ConfigMapInterface, cm *corev1.ConfigMap, key string, state any) error {
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return err
@@ -427,7 +427,7 @@ func saveState(ctx context.Context, maps typedcorev1.ConfigMapInterface, cm *cor
 	if cm.Data == nil {
 		cm.Data = map[string]string{}
 	}
-	cm.Data[parent] = string(raw)
+	cm.Data[key] = string(raw)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var saved *corev1.ConfigMap
@@ -609,7 +609,7 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 		if err != nil {
 			return result, err
 		}
-		cm, state, err := loadWorkflow(ctx, d.maps, id)
+		cm, state, err := loadWorkflow(ctx, d.stateMaps, id)
 		if err != nil {
 			return result, err
 		}
@@ -702,7 +702,7 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 		if dry {
 			return cardResult{skipped, id + ": sequential workflow [dry-run]"}, nil
 		}
-		if err := saveState(ctx, d.maps, cm, id, &decision.State); err != nil {
+		if err := saveState(ctx, d.stateMaps, cm, id, &decision.State); err != nil {
 			return result, err
 		}
 		if prepared == nil {
@@ -713,7 +713,7 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 			if !prepared.attempted {
 				// Only undo our own claim, and only when PUT was never reached.
 				// A competing writer wins the CAS; its state is never overwritten.
-				if restoreErr := saveState(ctx, d.maps, cm, id, state); restoreErr != nil {
+				if restoreErr := saveState(ctx, d.stateMaps, cm, id, state); restoreErr != nil {
 					return result, errors.Join(err, restoreErr)
 				}
 			}
@@ -798,7 +798,7 @@ func (read *workflowRead) gate(ctx context.Context, id string) error {
 	if task.Status != strandedColumn {
 		return blocked("parent %s is not In Progress", parent)
 	}
-	_, state, err := loadWorkflow(ctx, d.maps, parent)
+	_, state, err := loadWorkflow(ctx, d.stateMaps, parent)
 	if err != nil {
 		return err
 	}
@@ -822,7 +822,7 @@ func (read *workflowRead) gate(ctx context.Context, id string) error {
 // Membership survives relation deletion. Without this lookup, detaching a
 // queued child would turn it into unrestricted standalone work.
 func (d *dispatcher) workflowMembership(ctx context.Context, id string) (string, error) {
-	cm, _, err := loadWorkflow(ctx, d.maps, id)
+	cm, _, err := loadWorkflow(ctx, d.stateMaps, id)
 	if err != nil {
 		return "", err
 	}

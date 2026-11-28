@@ -183,8 +183,8 @@ func TestConcurrentProjectIssuanceHasOneSharedWinner(t *testing.T) {
 	base := time.Now().Add(-time.Hour)
 	f.enqueueProject("proj", "a", authorColumn, "high", base)
 	f.enqueueProject("second", "b", authorColumn, "high", base)
-	barrier := &projectReadBarrier{ConfigMapInterface: f.d.maps, ready: make(chan struct{}, 2), release: make(chan struct{})}
-	f.d.maps = barrier
+	barrier := &projectReadBarrier{ConfigMapInterface: f.d.stateMaps, ready: make(chan struct{}, 2), release: make(chan struct{})}
+	f.d.stateMaps = barrier
 	type result struct {
 		id      string
 		command *workerCommand

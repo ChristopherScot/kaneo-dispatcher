@@ -349,7 +349,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	shared := &dispatcher{
 		reviewProfiles: profiles,
-		maps:           workflowStore(t),
+		stateMaps:      workflowStore(t),
 		owner:          "TestOwner",
 		branchPrefix:   "fix/",
 		projects:       []projectConfig{{ID: "proj", Flow: "default"}},
@@ -360,7 +360,6 @@ func newFixture(t *testing.T) *fixture {
 		ghToken:        "ghtoken",
 		stale:          4 * time.Hour,
 		unclaimed:      15 * time.Minute,
-		now:            time.Now,
 		exec:           f.pods.exec,
 		wake:           f.pods.wake,
 		client:         &http.Client{Timeout: 5 * time.Second},

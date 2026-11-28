@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/looplab/fsm"
 )
@@ -27,6 +28,20 @@ func (dispatchFlow) sweep(column string) (stage, bool) { return sweeps(column) }
 func (dispatchFlow) ticketFSM(column string) *fsm.FSM  { return newTicketFSM(column) }
 func (dispatchFlow) nextWorkflow(ctx context.Context, state workflow, seen workflowObservation) (workflowDecision, error) {
 	return nextWorkflow(ctx, state, seen)
+}
+
+// workedBefore is true once the card's history shows it in a column past the
+// author's intake column, in this flow's board order: work, or a human's
+// deliberate drag, put it there. A destination the flow does not know, or
+// one Kaneo did not record, counts as worked: when in doubt, never promote.
+func (dispatchFlow) workedBefore(work workState) bool {
+	intake := slices.Index(ticketColumns, authorColumn)
+	for _, column := range work.destinations {
+		if at := slices.Index(ticketColumns, column); at < 0 || at > intake {
+			return true
+		}
+	}
+	return false
 }
 
 func (dispatchFlow) validateBoard(b board) error {

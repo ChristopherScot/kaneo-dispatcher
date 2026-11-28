@@ -4,6 +4,7 @@ package main
 // to spare, move the most important never-worked backlog card to To Do.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,10 +14,11 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
-)
 
-const backlogColumn = "backlog"
+	corev1 "k8s.io/api/core/v1"
+)
 
 var errPromotionRunning = errors.New("promotion already running")
 
@@ -30,17 +32,18 @@ func hold(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", errHeld, fmt.Sprintf(format, args...))
 }
 
-// promoteAccepted is the body POST /promote answers with. The kaneo-promote
-// CronJob in homelab checks for it.
+// promoteAccepted is the body POST /promote answers with. It is a protocol
+// constant shared with the kaneo-promote CronJob in homelab, which checks for
+// it: change both together.
 const promoteAccepted = "promotion accepted"
 
-// promotion is what one pass found. card describes the promoted card - or,
+// promotion is what one pass found. detail describes the promoted card - or,
 // in a dry run, the one it would promote - and is set only when promote
 // returns no error. usage is set whenever the pass read it, whatever the
 // outcome.
 type promotion struct {
-	card  string
-	usage *claudeUsage
+	detail string
+	usage  *claudeUsage
 }
 
 // promote is one daily pass over every configured board. The boards share
@@ -49,20 +52,21 @@ type promotion struct {
 // the pods are woken. It returns an errHeld error when it decides not to
 // promote, errPromotionRunning if another pass holds the lock, and any other
 // error for something it could not find out; it never promotes on a guess.
+// The returned promotion's usage is valid even when the error is not nil.
 func (d *dispatcher) promote(ctx context.Context, dryRun bool) (promotion, error) {
 	if !d.promoteMu.TryLock() {
 		return promotion{}, errPromotionRunning
 	}
 	defer d.promoteMu.Unlock()
 
-	backlogs, err := d.idleBoards(ctx)
+	backlogs, commands, err := d.idleBacklogs(ctx)
 	if err != nil {
 		return promotion{}, err
 	}
 	if err := d.unclaimedToday(ctx); err != nil {
 		return promotion{}, err
 	}
-	next, err := bestCandidate(ctx, backlogs)
+	next, err := bestCandidate(ctx, backlogs, commands)
 	if err != nil {
 		return promotion{}, err
 	}
@@ -91,15 +95,15 @@ func (d *dispatcher) promote(ctx context.Context, dryRun bool) (promotion, error
 		return report, hold("work account has %.0f%% or less of a window left", d.minRemaining*100)
 	}
 
-	// Waking and probing take minutes. Read the boards and stages again so
+	// Waking and probing take minutes. Check the boards and stages again so
 	// the move acts on a fresh "nothing is working", not the one from before.
 	// Kaneo has no conditional writes, so a drag in the milliseconds left
 	// can still land beside the promoted card; the queue runs both in turn.
-	if _, err := d.idleBoards(ctx); err != nil {
+	if _, _, err := d.idleBacklogs(ctx); err != nil {
 		return report, err
 	}
 	if dryRun {
-		report.card = next.detail
+		report.detail = next.detail
 		return report, nil
 	}
 	// The day is read again here, not at the start: a pass that began just
@@ -120,7 +124,7 @@ func (d *dispatcher) promote(ctx context.Context, dryRun bool) (promotion, error
 	if err != nil {
 		return report, err
 	}
-	report.card = next.detail
+	report.detail = next.detail
 	return report, nil
 }
 
@@ -130,8 +134,8 @@ func (d *dispatcher) unclaimedToday(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if last.Day == d.today() {
-		return hold("already promoted today (%s)", last.Card)
+	if last.Day >= d.today() {
+		return hold("already promoted today (%s)", last.CardID)
 	}
 	return nil
 }
@@ -141,37 +145,37 @@ type projectBacklog struct {
 	cards []card
 }
 
-// idleBoards reads everything "nothing is working" depends on: open stage
-// commands, then every configured board. It returns an errHeld error naming
-// the first thing found working; otherwise every board's Backlog column.
-func (d *dispatcher) idleBoards(ctx context.Context) ([]projectBacklog, error) {
-	cm, err := d.commandStore(ctx)
+// idleBacklogs checks that nothing is working - no stage holds an open
+// command, no configured board has a card in an active column - and returns
+// every board's Backlog column with the command store it read. It returns an
+// errHeld error naming the first thing found working.
+func (d *dispatcher) idleBacklogs(ctx context.Context) (backlogs []projectBacklog, commands *corev1.ConfigMap, err error) {
+	commands, err = d.commandStore(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, column := range slices.Sorted(maps.Keys(routes)) {
 		st := routes[column]
-		err := d.stageAvailable(cm, "", st.name())
+		err := d.stageAvailable(commands, "", st.name())
 		if errors.Is(err, errPodBusy) {
-			return nil, hold("%s stage holds an open command", st.name())
+			return nil, nil, hold("%s stage holds an open command", st.name())
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	var backlogs []projectBacklog
 	for _, config := range d.projects {
 		scope, err := d.projectScope(config)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		cards, err := scope.idleBacklog(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", scope.project, err)
+			return nil, nil, fmt.Errorf("%s: %w", scope.project, err)
 		}
 		backlogs = append(backlogs, projectBacklog{scope, cards})
 	}
-	return backlogs, nil
+	return backlogs, commands, nil
 }
 
 // idleBacklog reads one board and returns its Backlog column, or an
@@ -196,58 +200,113 @@ func (d *projectDispatcher) idleBacklog(ctx context.Context) ([]card, error) {
 	return backlog, nil
 }
 
+// waitingCard is a backlog card whose history has been read: the cheap
+// first look every candidate gets.
+type waitingCard struct {
+	scope   *projectDispatcher
+	card    card
+	work    workState
+	entered time.Time
+}
+
 // bestCandidate returns the card to promote: the first eligible card of the
 // highest priority that has one, oldest first within it, or an errHeld error
-// when no card qualifies. Priority is on the board already, while
-// eligibility and the FIFO clock each cost Kaneo reads, so it checks one
-// priority at a time and never reads a lower priority's cards when a higher
-// one has work.
-func bestCandidate(ctx context.Context, backlogs []projectBacklog) (queuedCard, error) {
-	type waiting struct {
+// when no card qualifies. Priority is on the board already. Within a
+// priority, every card's history is read once - it rules out worked cards
+// and dates the rest - and the remaining checks run in FIFO order, stopping
+// at the first card that passes. Lower priorities are never read when a
+// higher one has an eligible card.
+func bestCandidate(ctx context.Context, backlogs []projectBacklog, commands *corev1.ConfigMap) (queuedCard, error) {
+	type onBoard struct {
 		scope *projectDispatcher
 		card  card
 	}
-	byPriority := map[int][]waiting{}
+	byPriority := map[int][]onBoard{}
 	for _, b := range backlogs {
 		for _, c := range b.cards {
 			rank := priorityRank(c.Priority)
-			byPriority[rank] = append(byPriority[rank], waiting{b.scope, c})
+			byPriority[rank] = append(byPriority[rank], onBoard{b.scope, c})
 		}
 	}
 	for _, rank := range slices.Sorted(maps.Keys(byPriority)) {
-		var queue []queuedCard
-		for _, w := range byPriority[rank] {
-			next, err := w.scope.promotionCandidate(ctx, w.card)
-			if errors.Is(err, errWorkflowBlocked) {
-				slog.Info("promote skip", "project", w.scope.project, "card", w.card.name(), "reason", err)
+		var waiting []waitingCard
+		for _, b := range byPriority[rank] {
+			w, err := b.scope.firstLook(ctx, b.card, commands)
+			if skipIneligible(b.scope, b.card, err) {
 				continue
 			}
 			if err != nil {
-				return queuedCard{}, fmt.Errorf("%s: %s: %w", w.scope.project, w.card.name(), err)
+				return queuedCard{}, err
 			}
-			queue = append(queue, next)
+			waiting = append(waiting, w)
 		}
-		if len(queue) > 0 {
-			return slices.MinFunc(queue, compareQueuedCards), nil
+		slices.SortFunc(waiting, func(a, b waitingCard) int {
+			return cmp.Or(a.entered.Compare(b.entered), strings.Compare(a.card.ID, b.card.ID))
+		})
+		for _, w := range waiting {
+			next, err := w.scope.promotionCandidate(ctx, w)
+			if skipIneligible(w.scope, w.card, err) {
+				continue
+			}
+			if err != nil {
+				return queuedCard{}, err
+			}
+			return next, nil
 		}
 	}
 	return queuedCard{}, hold("no eligible backlog card")
 }
 
-// promotionCandidate returns the card's queue entry, or an
-// errWorkflowBlocked error saying why it is not eligible. Only cards that
-// have never moved past To Do qualify: a card that failed back to Backlog
-// was worked, and promoting it would retry a failure every day. A human
-// moving it to To Do is still the way to retry. The card's own Kaneo history
-// decides, so nothing the dispatcher stores or archives can change it.
-func (d *projectDispatcher) promotionCandidate(ctx context.Context, c card) (queuedCard, error) {
+// skipIneligible logs and reports an ineligible card. Any other error is the
+// caller's to return.
+func skipIneligible(scope *projectDispatcher, c card, err error) bool {
+	if !errors.Is(err, errWorkflowBlocked) {
+		return false
+	}
+	slog.Info("promote skip", "project", scope.project, "card", c.name(), "reason", err)
+	return true
+}
+
+// firstLook reads the card's history: enough to rule out a card that was
+// worked before or whose last move is unresolved, and to date the rest. An
+// ineligible card is an errWorkflowBlocked error.
+//
+// Only cards the flow says were never worked qualify: a card that failed back
+// to Backlog was worked, and promoting it would retry a failure every day. A
+// human moving it to To Do is still the way to retry. The card's own Kaneo
+// history decides, so nothing the dispatcher stores or archives can change it.
+func (d *projectDispatcher) firstLook(ctx context.Context, c card, commands *corev1.ConfigMap) (waitingCard, error) {
 	work, err := d.cardHistory(ctx, c.ID)
 	if err != nil {
-		return queuedCard{}, err
+		return waitingCard{}, fmt.Errorf("%s: %s: %w", d.project, c.name(), err)
 	}
-	if work.pastToDo {
-		return queuedCard{}, blocked("it has moved past To Do before")
+	if d.flow.workedBefore(work) {
+		return waitingCard{}, blocked("it has moved past To Do before")
 	}
+	last, err := readMove(commands, c.ID)
+	if err != nil {
+		return waitingCard{}, err
+	}
+	if last.unresolvedFrom(backlogColumn, work.enteredAt) {
+		// It would be chosen, and fail to move, every day; say so loudly
+		// and let the next card have the day.
+		slog.Error("promote skip: an earlier move of this card is unresolved; recover it by hand", "project", d.project, "card", c.name())
+		return waitingCard{}, blocked("an earlier move is unresolved")
+	}
+	entered, err := work.clock(c)
+	if err != nil {
+		// A card nothing dates cannot take its place in the queue; it is
+		// skipped rather than stopping every other card's promotion.
+		return waitingCard{}, blocked("%v", err)
+	}
+	return waitingCard{scope: d, card: c, work: work, entered: entered}, nil
+}
+
+// promotionCandidate runs the remaining checks on a card that passed
+// firstLook and returns its queue entry, or an errWorkflowBlocked error
+// saying why it is not eligible.
+func (d *projectDispatcher) promotionCandidate(ctx context.Context, w waitingCard) (queuedCard, error) {
+	c := w.card
 	// The same gate a launch passes: manual cards, unmet dependencies and
 	// workflow parents and children are not standalone work.
 	if err := d.workflowGate(ctx, c.ID); err != nil {
@@ -255,7 +314,7 @@ func (d *projectDispatcher) promotionCandidate(ctx context.Context, c card) (que
 	}
 	repo, ok, err := d.repoForTask(ctx, c.ID)
 	if err != nil {
-		return queuedCard{}, err
+		return queuedCard{}, fmt.Errorf("%s: %s: %w", d.project, c.name(), err)
 	}
 	if !ok {
 		return queuedCard{}, blocked("card needs exactly one repo: label")
@@ -263,25 +322,20 @@ func (d *projectDispatcher) promotionCandidate(ctx context.Context, c card) (que
 	if err := d.requireRepository(repo); err != nil {
 		return queuedCard{}, err
 	}
-	entered, err := work.clock(c)
-	if err != nil {
-		// A card nothing dates cannot take its place in the queue; it is
-		// skipped rather than stopping every other card's promotion.
-		return queuedCard{}, blocked("%v", err)
-	}
 	label := c.Priority
 	if label == "" {
 		label = "no-priority"
 	}
 	detail := fmt.Sprintf("%s: %s (%s, %s): backlog -> %s", d.project, c.name(), repo, label, authorColumn)
-	return d.queueEntry(c, backlogColumn, routes[authorColumn], repo, work, entered, detail), nil
+	return d.queueEntry(c, backlogColumn, d.flow.routes()[authorColumn], repo, w.work, detail)
 }
 
-// today is the UTC day promotions are counted in.
+// today is the UTC day promotions are counted in. Days are YYYY-MM-DD, so
+// they compare in time order as strings.
 func (d *dispatcher) today() string { return d.clockNow().UTC().Format(time.DateOnly) }
 
-// clockNow is the dispatcher's clock: injected for tests, the wall clock for
-// any dispatcher built without one.
+// clockNow is the dispatcher's clock: injected for tests, the wall clock
+// otherwise.
 func (d *dispatcher) clockNow() time.Time {
 	if d.now == nil {
 		return time.Now()
@@ -330,6 +384,6 @@ func (d *dispatcher) runPromotion(ctx context.Context, dryRun bool) {
 	case err != nil:
 		slog.Error("promotion failed", append(attrs, "err", err)...)
 	default:
-		slog.Info("promoted", append(attrs, "card", p.card)...)
+		slog.Info("promoted", append(attrs, "card", p.detail)...)
 	}
 }

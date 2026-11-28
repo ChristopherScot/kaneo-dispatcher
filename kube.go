@@ -48,7 +48,7 @@ func newPodClient(ns string) (podClient, error) {
 		return podClient{}, err
 	}
 
-	run := func(ctx context.Context, pod string, argv []string, stdout io.Writer) (int, error) {
+	var run streamExec = func(ctx context.Context, pod string, argv []string, stdout, stderr io.Writer) (int, error) {
 		req := cs.CoreV1().RESTClient().Post().
 			Resource("pods").Namespace(ns).Name(pod).SubResource("exec").
 			VersionedParams(&corev1.PodExecOptions{
@@ -60,7 +60,7 @@ func newPodClient(ns string) (podClient, error) {
 		if err != nil {
 			return 0, err
 		}
-		err = ex.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: stdout, Stderr: io.Discard})
+		err = ex.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: stdout, Stderr: stderr})
 		// The interface rather than the concrete CodeExitError, so this
 		// keeps matching whether the library returns it by value or by
 		// pointer. A non-zero exit is an answer, not a failure to ask.
@@ -73,7 +73,7 @@ func newPodClient(ns string) (podClient, error) {
 	// Output is discarded, as kubectl's was: what matters is the exit
 	// code, and a launched run redirects its own output anyway.
 	exec := func(ctx context.Context, pod string, argv []string) (int, error) {
-		return run(ctx, pod, argv, io.Discard)
+		return run(ctx, pod, argv, io.Discard, io.Discard)
 	}
 	usage := func(ctx context.Context, pod string) (claudeUsage, error) {
 		return readUsage(ctx, pod, run)

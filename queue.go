@@ -19,17 +19,21 @@ type queuedCard struct {
 	detail    string
 }
 
+// queueEntry is how a card on a board becomes a candidate in any queue: its
+// priority, its FIFO clock, and the column visit a later move or launch must
+// still find. It fails only when nothing dates the card (see workState.clock).
+func (d *projectDispatcher) queueEntry(c card, column string, st stage, repo string, work workState, detail string) (queuedCard, error) {
+	entered, err := work.clock(c)
+	if err != nil {
+		return queuedCard{}, err
+	}
+	c.queueVisit = &work.enteredAt
+	return queuedCard{scope: d, card: c, column: column, stage: st, repo: repo, enteredAt: entered, priority: priorityRank(c.Priority), detail: detail}, nil
+}
+
 // priorityRank orders cards, lowest rank first. A priority Kaneo adds later,
 // or a typo, queues behind everything else rather than holding the card or
 // the whole queue.
-// queueEntry is how a card on a board becomes a candidate in any queue: its
-// priority, its FIFO clock (entered, from workState.clock), and the column
-// visit a later move or launch must still find.
-func (d *projectDispatcher) queueEntry(c card, column string, st stage, repo string, work workState, entered time.Time, detail string) queuedCard {
-	c.queueVisit = &work.enteredAt
-	return queuedCard{scope: d, card: c, column: column, stage: st, repo: repo, enteredAt: entered, priority: priorityRank(c.Priority), detail: detail}
-}
-
 func priorityRank(priority string) int {
 	switch priority {
 	case "urgent":

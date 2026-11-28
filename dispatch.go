@@ -39,6 +39,10 @@ func (s stage) name() string { return strings.TrimPrefix(path.Base(s.script), "s
 // the sweep hands stranded cards back to this route by key.
 const authorColumn = "to-do"
 
+// backlogColumn is where cards wait before any stage; daily promotion moves
+// them from here to authorColumn.
+const backlogColumn = "backlog"
+
 // routes maps dispatching columns to stages; other movements are audit-only.
 var routes = map[string]stage{
 	authorColumn: {0, "/usr/local/bin/stage-author"},
@@ -95,7 +99,7 @@ type dispatcher struct {
 	ghToken        string
 	stale          time.Duration                  // grace period after a worker starts
 	unclaimed      time.Duration                  // retry delay when no worker has started
-	maps           typedcorev1.ConfigMapInterface // the runtime ConfigMaps: workflows, commands, promotion
+	stateMaps      typedcorev1.ConfigMapInterface // the runtime ConfigMaps: workflows, commands, promotion
 	kaneoLimit     kaneoCooldown
 	sweepMu        sync.Mutex // prevent overlapping asynchronous sweeps
 	promoteMu      sync.Mutex // prevent overlapping promotions; separate so a sweep cannot cost the day's promotion
@@ -180,11 +184,10 @@ func fromEnv() (*dispatcher, error) {
 		stale:        stale,
 		unclaimed:    unclaimed,
 		exec:         pods.exec,
-		maps:         pods.maps,
+		stateMaps:    pods.maps,
 		wake:         pods.wake,
 		usage:        pods.usage,
 		minRemaining: minRemaining,
-		now:          time.Now,
 		client:       &http.Client{Timeout: 30 * time.Second},
 	}, nil
 }

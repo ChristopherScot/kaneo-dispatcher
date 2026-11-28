@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -18,6 +19,11 @@ import (
 //
 //go:embed usage.sh
 var usageProbe string
+
+// streamExec runs argv in a pod with its output streamed to stdout and
+// stderr, and reports the exit code. As with execer, an error means the
+// command could not be run at all.
+type streamExec func(ctx context.Context, pod string, argv []string, stdout, stderr io.Writer) (int, error)
 
 // usageReader reports the work account's usage as seen from one pod.
 type usageReader func(ctx context.Context, pod string) (claudeUsage, error)
@@ -80,18 +86,37 @@ func parseUsage(line []byte) (claudeUsage, error) {
 const maxUsageOutput = 64 << 10
 
 // readUsage runs the probe in pod through run and parses its output.
-func readUsage(ctx context.Context, pod string, run func(context.Context, string, []string, io.Writer) (int, error)) (claudeUsage, error) {
+func readUsage(ctx context.Context, pod string, run streamExec) (claudeUsage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	var out bytes.Buffer
-	rc, err := run(ctx, pod, []string{"sh", "-c", usageProbe}, &limitedWriter{w: &out, n: maxUsageOutput})
+	diagnostics := &keepFirst{n: maxProbeDiagnostics}
+	rc, err := run(ctx, pod, []string{"sh", "-c", usageProbe}, &limitedWriter{w: &out, n: maxUsageOutput}, diagnostics)
 	if err != nil {
 		return claudeUsage{}, fmt.Errorf("usage probe in %s: %w", pod, err)
 	}
 	if rc != 0 {
-		return claudeUsage{}, fmt.Errorf("usage probe in %s exited %d", pod, rc)
+		return claudeUsage{}, fmt.Errorf("usage probe in %s exited %d: %q", pod, rc, strings.TrimSpace(diagnostics.buf.String()))
 	}
 	return parseUsage(out.Bytes())
+}
+
+// maxProbeDiagnostics bounds how much of the probe's stderr a failure
+// carries into the log.
+const maxProbeDiagnostics = 2 << 10
+
+// keepFirst keeps the first n bytes written and quietly drops the rest: for
+// diagnostics, where a long message must not fail the command it describes.
+type keepFirst struct {
+	buf bytes.Buffer
+	n   int
+}
+
+func (k *keepFirst) Write(p []byte) (int, error) {
+	if room := k.n - k.buf.Len(); room > 0 {
+		k.buf.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
 }
 
 // limitedWriter accepts writes until they would pass n bytes in total, then

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -300,7 +301,7 @@ func TestBacklogMovesLeaveThePromotionStoreAlone(t *testing.T) {
 	if _, err := scope.moveTicket(t.Context(), "failed", "in-progress", "author-failed", work.enteredAt, false); err != nil {
 		t.Fatalf("moveTicket(author-failed) error = %v", err)
 	}
-	promotions, err := loadStateMap(t.Context(), f.d.maps, promotionMap)
+	promotions, err := loadStateMap(t.Context(), f.d.stateMaps, promotionMap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,8 +346,8 @@ func TestClaimPromotionRereadsAfterAConflictingClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	today := f.d.today()
-	other := &dispatcher{maps: f.d.maps, now: f.d.now}
-	f.d.maps = &racingMaps{ConfigMapInterface: f.d.maps, other: func() {
+	other := &dispatcher{stateMaps: f.d.stateMaps, now: f.d.now}
+	f.d.stateMaps = &racingMaps{ConfigMapInterface: f.d.stateMaps, other: func() {
 		if err := other.claimPromotion(t.Context(), today, "theirs"); err != nil {
 			t.Errorf("other replica's claimPromotion(%s) error = %v", today, err)
 		}
@@ -480,7 +481,7 @@ func TestParseUsageReadsClaudeCodeEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseUsage(captured) error = %v", err)
 	}
-	if u.FiveHour.Utilization != 0.6 || u.SevenDay.Utilization != 0.5 {
+	if basisPoints(u.FiveHour.Utilization) != 6000 || basisPoints(u.SevenDay.Utilization) != 5000 {
 		t.Errorf("parseUsage(captured) = %+v, want five_hour 0.6, seven_day 0.5", u)
 	}
 }
@@ -521,4 +522,65 @@ func TestPromoteQueuesUnknownPriorityLast(t *testing.T) {
 	f.enqueue("unknown", backlogColumn, "someday", time.Now())
 	f.promote(false)
 	f.wantColumns(map[string]string{"unknown": authorColumn})
+}
+
+func TestPromotePassesOverACardWhoseLastMoveIsUnresolved(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("stuck", backlogColumn, "urgent", time.Now().Add(-time.Hour))
+	work, err := f.d.cardHistory(t.Context(), "stuck")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A move out of Backlog was claimed at this visit and never confirmed.
+	f.saveRecord(moveKey("stuck"), &workflowMove{Task: "stuck", From: backlogColumn, To: authorColumn, Visit: work.enteredAt})
+	f.enqueue("next", backlogColumn, "low", time.Now())
+	f.promote(false)
+	f.wantColumns(map[string]string{"stuck": backlogColumn, "next": authorColumn})
+}
+
+func TestClaimPromotionNeverMovesTheDayBackwards(t *testing.T) {
+	f := promotable(t)
+	if err := f.d.claimPromotion(t.Context(), "2026-11-29", "today"); err != nil {
+		t.Fatal(err)
+	}
+	// A replica whose clock still reads yesterday.
+	if err := f.d.claimPromotion(t.Context(), "2026-11-28", "late"); !errors.Is(err, errAlreadyPromoted) {
+		t.Errorf("claimPromotion(2026-11-28) after 2026-11-29 error = %v, want errAlreadyPromoted", err)
+	}
+}
+
+func TestWorkedBeforeFollowsTheFlowsColumnOrder(t *testing.T) {
+	flow, err := resolveFlow("default", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name         string
+		destinations []string
+		worked       bool
+	}{
+		{name: "never_moved"},
+		{name: "intake_only", destinations: []string{authorColumn, backlogColumn}},
+		{name: "started", destinations: []string{authorColumn, strandedColumn, backlogColumn}, worked: true},
+		{name: "parked", destinations: []string{"needs-human-review", backlogColumn}, worked: true},
+		{name: "unrecorded_destination", destinations: []string{""}, worked: true},
+		{name: "column_the_flow_does_not_know", destinations: []string{"icebox"}, worked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := flow.workedBefore(workState{destinations: tc.destinations}); got != tc.worked {
+				t.Errorf("workedBefore(%q) = %v, want %v", tc.destinations, got, tc.worked)
+			}
+		})
+	}
+}
+
+func TestReadUsageReportsTheProbesOwnError(t *testing.T) {
+	run := func(_ context.Context, _ string, _ []string, _, stderr io.Writer) (int, error) {
+		_, _ = io.WriteString(stderr, "no work account token\n")
+		return 1, nil
+	}
+	_, err := readUsage(t.Context(), "claude-session-0", run)
+	if err == nil || !strings.Contains(err.Error(), "no work account token") {
+		t.Errorf("readUsage() error = %v, want it to carry the probe's stderr", err)
+	}
 }
