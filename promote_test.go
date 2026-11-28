@@ -317,3 +317,16 @@ func TestBacklogPromotedEventOnlyLeavesBacklog(t *testing.T) {
 		t.Error("backlog-promoted from in-review error = nil, want error")
 	}
 }
+
+func TestPromoteQueuesUnknownPriorityLast(t *testing.T) {
+	f := promotable(t)
+	f.enqueue("unknown", backlogColumn, "someday", time.Now().Add(-time.Hour))
+	f.enqueue("none", backlogColumn, "", time.Now())
+	f.promote(false)
+	f.wantColumns(map[string]string{"none": authorColumn, "unknown": backlogColumn})
+
+	f = promotable(t)
+	f.enqueue("unknown", backlogColumn, "someday", time.Now())
+	f.promote(false)
+	f.wantColumns(map[string]string{"unknown": authorColumn})
+}

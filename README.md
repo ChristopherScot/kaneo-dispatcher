@@ -178,7 +178,8 @@ change with this policy.
 Status webhooks, worker completion reports, and the five-minute reconciler all
 select from the same queues across configured projects. Each worker stage has one slot. Eligible
 cards are selected **Urgent → High → Medium → Low → No priority**, with FIFO
-within each priority. FIFO uses the latest status-change timestamp, or creation
+within each priority. A priority the dispatcher does not recognise queues after
+No priority instead of stopping the sweep. FIFO uses the latest status-change timestamp, or creation
 time for a card created directly in its current column. Equal timestamps use
 raw task ID as a deterministic tie-breaker; board position and webhook delivery
 order do not affect selection.

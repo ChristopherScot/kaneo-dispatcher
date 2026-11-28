@@ -260,12 +260,8 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 	// The stage owns resume/rework policy. A PR or integration status may
 	// exist even though its corresponding board transition never happened.
 	line := fmt.Sprintf("%s (%s, %dh)", c.name(), column, int(age.Hours()))
-	priority, err := priorityRank(c.Priority)
-	if err != nil {
-		return cardResult{}, err
-	}
 	c.queueVisit = &work.enteredAt
-	*queue = append(*queue, queuedCard{scope: d, card: c, column: column, stage: st, repo: repo, enteredAt: enteredAt, priority: priority, detail: line})
+	*queue = append(*queue, queuedCard{scope: d, card: c, column: column, stage: st, repo: repo, enteredAt: enteredAt, priority: priorityRank(c.Priority), detail: line})
 	return cardResult{}, nil
 }
 

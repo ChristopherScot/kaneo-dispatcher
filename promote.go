@@ -253,10 +253,7 @@ func (d *projectDispatcher) promotionCandidate(ctx context.Context, c card, stor
 	if err := d.requireRepository(repo); err != nil {
 		return queuedCard{}, err
 	}
-	priority, err := priorityRank(c.Priority)
-	if err != nil {
-		return queuedCard{}, err
-	}
+	priority := priorityRank(c.Priority)
 	work, err := d.taskWork(ctx, c.ID, stage{})
 	if err != nil {
 		return queuedCard{}, err

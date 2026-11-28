@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"fmt"
 	"strings"
 	"time"
 
@@ -20,20 +19,23 @@ type queuedCard struct {
 	detail    string
 }
 
-func priorityRank(priority string) (int, error) {
+// priorityRank orders cards, lowest rank first. A priority Kaneo adds later,
+// or a typo, queues behind everything else rather than holding the card or
+// the whole queue.
+func priorityRank(priority string) int {
 	switch priority {
 	case "urgent":
-		return 0, nil
+		return 0
 	case "high":
-		return 1, nil
+		return 1
 	case "medium":
-		return 2, nil
+		return 2
 	case "low":
-		return 3, nil
+		return 3
 	case "", "no-priority":
-		return 4, nil
+		return 4
 	default:
-		return 0, fmt.Errorf("unknown priority %q", priority)
+		return 5
 	}
 }
 
