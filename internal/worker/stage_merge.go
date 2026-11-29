@@ -56,16 +56,17 @@ func (r *runner) merge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	r.log.Info("review verdict", "decision", decision)
 	commentErr := r.comment(ctx, "Nightly review (independent panel): "+decision+"\n\n"+r.evidence(text))
 	switch decision {
 	case "BLOCKED":
 		return errors.Join(commentErr, r.block(ctx, "Review could not finish. After restoring the missing evidence, return this card to Mergeable for a fresh review.\n\n"+r.evidence(text)))
 	case "RISKY":
 		if err := r.gh(ctx, nil, "label", "create", "risky", "--repo", r.cfg.Repo, "--color", "B60205", "--description", "Review requires a human decision", "--force"); err != nil {
-			r.log.Print("risk label: ", r.redact(err.Error()))
+			r.log.Warn("risk label failed", "error", r.redact(err.Error()))
 		}
 		if err := r.gh(ctx, nil, "pr", "edit", strconv.Itoa(r.payload.PR), "--repo", r.cfg.Repo, "--add-label", "risky"); err != nil {
-			r.log.Print("risk label: ", r.redact(err.Error()))
+			r.log.Warn("risk label failed", "error", r.redact(err.Error()))
 		}
 		return errors.Join(commentErr, r.block(ctx, "The review panel flagged this pull request's blast radius for a human decision.\n\n"+r.evidence(text)))
 	case "NO-MERGE":
@@ -214,6 +215,7 @@ func (r *runner) verifyMerge(ctx context.Context, receipt mergeReceipt, method s
 		if len(runs) < 100 {
 			state = workflowResult(runs)
 		}
+		r.log.Info("merge commit CI", "sha", receipt.MergeSHA, "state", state, "poll", attempt+1)
 		switch state {
 		case "success":
 			return r.outcome(ctx, "succeeded")

@@ -22,8 +22,12 @@ func (r *runner) author(ctx context.Context) error {
 	// the shutdown report below keeps its own budget even if preservation is
 	// slow. Both run in sequence against the ceiling shutdownBudget documents.
 	preserveCtx, preserveCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	r.log.Info("preserving author work", "branch", r.payload.Branch)
 	pushedSHA, checkpoint, preserveErr := r.preserveAuthor(preserveCtx)
 	preserveCancel()
+	if preserveErr == nil {
+		r.log.Info("author work preserved", "sha", pushedSHA, "checkpoint", checkpoint)
+	}
 	ctx, cancel, runErr := shutdownBudget(ctx, runErr, 30*time.Second)
 	defer cancel()
 	if preserveErr != nil {
@@ -203,9 +207,11 @@ func (r *runner) test(ctx context.Context) (resultErr error) {
 	if verdictErr != nil || runErr != nil {
 		verdict = "BLOCKED"
 	}
+	r.log.Info("test verdict", "verdict", verdict)
 	// The CLI may time out before emitting any JSON output. Carry the cause
 	// into both reports rather than publishing an empty quoted string.
 	if cause := errors.Join(runErr, verdictErr); cause != nil {
+		r.log.Error("test execution did not complete", "error", r.redact(cause.Error()))
 		text += "\nTest execution did not complete: " + cause.Error()
 	}
 	state := map[string]string{"PASS": "success", "FAIL": "failure", "BLOCKED": "error"}[verdict]
@@ -214,7 +220,7 @@ func (r *runner) test(ctx context.Context) (resultErr error) {
 		return errors.Join(runErr, err)
 	}
 	if err := r.testLabel(ctx, verdict); err != nil {
-		r.log.Print("test label: ", r.redact(err.Error()))
+		r.log.Warn("test label failed", "error", r.redact(err.Error()))
 	}
 	if err := r.comment(ctx, fmt.Sprintf("Nightly integration test: **%s** for `%s`.\n\n%s", verdict, r.payload.HeadSHA, r.evidence(text))); err != nil {
 		return errors.Join(runErr, err)

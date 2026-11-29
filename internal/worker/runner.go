@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,6 +24,9 @@ type Config struct {
 	Stage, Task, Repo, Command                                                 string
 	Workspace, StateDir, Lock, LaunchAck, DispatcherURL                        string
 	APIKeyFile, GitTokenFile, ClaudeTokenDir, Settings, Model, Fallback, Owner string
+	// Backend names the execution backend in every log line: "session" for
+	// the long-lived session pods, "job" for an ephemeral Job.
+	Backend string
 }
 
 func Environment(stage, task, repo, command string) Config {
@@ -34,7 +37,8 @@ func Environment(stage, task, repo, command string) Config {
 		APIKeyFile:    "/run/secrets/kaneo/api-key", GitTokenFile: "/run/secrets/git/token",
 		ClaudeTokenDir: env("CLAUDE_TOKEN_DIR", "/run/secrets/claude"),
 		Settings:       env("NIGHTLY_SETTINGS", "/usr/local/share/claude-pods/prompts/nightly-settings.json"),
-		Model:          env("NIGHTLY_MODEL", "claude-fable-5-1"), Fallback: env("NIGHTLY_MODEL_FALLBACK", "opus"), Owner: env("KANEO_OWNER", "chris")}
+		Model:          env("NIGHTLY_MODEL", "claude-fable-5-1"), Fallback: env("NIGHTLY_MODEL_FALLBACK", "opus"), Owner: env("KANEO_OWNER", "chris"),
+		Backend: env("KANEO_WORKER_BACKEND", "session")}
 }
 func env(name, fallback string) string {
 	if s := os.Getenv(name); s != "" {
@@ -49,7 +53,7 @@ type runner struct {
 	http                                       *http.Client
 	key, ghToken, dir, archive, prompt, digest string
 	payload                                    protocol.Payload
-	log                                        *log.Logger
+	log                                        *slog.Logger
 }
 
 func Run(ctx context.Context, cfg Config) error {
@@ -83,12 +87,12 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer file.Close()
 	writers := []io.Writer{os.Stdout, file}
-	if container, err := os.OpenFile("/proc/1/fd/1", os.O_WRONLY, 0); err == nil {
+	if container := containerStdout(os.Stdout); container != nil {
 		defer container.Close()
 		writers = append(writers, container)
 	}
 	r := runner{cfg: cfg, lock: lock, http: &http.Client{Timeout: 95 * time.Second}, key: key, ghToken: gh,
-		dir: filepath.Join(cfg.Workspace, filepath.Base(cfg.Repo)), archive: filepath.Join(cfg.StateDir, "commands", cfg.Command), log: log.New(io.MultiWriter(writers...), "", log.LstdFlags)}
+		dir: filepath.Join(cfg.Workspace, filepath.Base(cfg.Repo)), archive: filepath.Join(cfg.StateDir, "commands", cfg.Command), log: newLogger(io.MultiWriter(writers...), cfg)}
 	r.maintenance("warn")
 	defer func() {
 		// Shutdown time belongs to publishing work, not cache maintenance.
@@ -98,12 +102,37 @@ func Run(ctx context.Context, cfg Config) error {
 	}()
 	err = r.execute(ctx)
 	if err != nil {
-		r.log.Print(r.redact(err.Error()))
-	}
-	if err != nil {
+		r.log.Error("command failed", "error", r.redact(err.Error()))
 		return fmt.Errorf("%s", r.redact(err.Error()))
 	}
+	r.log.Info("command finished")
 	return nil
+}
+
+// newLogger emits one JSON line per entry, each carrying the run's identity,
+// so retained logs can be filtered by ticket, stage, command or backend.
+func newLogger(w io.Writer, cfg Config) *slog.Logger {
+	host, _ := os.Hostname()
+	return slog.New(slog.NewJSONHandler(w, nil)).With("task", cfg.Task, "stage", cfg.Stage, "command", cfg.Command, "backend", cfg.Backend, "host", host)
+}
+
+// containerStdout returns the container's stdout when it differs from the
+// worker's own. A session-pod worker is launched detached with stdout on
+// /dev/null, so its lines reach kubectl logs only through PID 1. A
+// foreground Job worker already writes there, and forwarding would print
+// every line twice.
+func containerStdout(stdout *os.File) *os.File {
+	container, err := os.OpenFile("/proc/1/fd/1", os.O_WRONLY, 0)
+	if err != nil {
+		return nil
+	}
+	own, ownErr := stdout.Stat()
+	theirs, theirErr := container.Stat()
+	if ownErr == nil && theirErr == nil && os.SameFile(own, theirs) {
+		_ = container.Close()
+		return nil
+	}
+	return container
 }
 func secret(path string) (string, error) {
 	raw, err := os.ReadFile(path)
@@ -141,6 +170,9 @@ func (r *runner) execute(ctx context.Context) error {
 	setupErr := r.ensureRepository(ctx)
 	if setupErr == nil {
 		setupErr = r.checkout(ctx)
+	}
+	if setupErr == nil {
+		r.log.Info("checkout ready", "mode", r.payload.Mode, "branch", r.payload.Branch, "pr", r.payload.PR)
 	}
 	if err := setupErr; err != nil {
 		// Execution was accepted, but no stage work has begun. Preserve the
@@ -189,9 +221,9 @@ func (r *runner) maintenance(action string) {
 	defer cancel()
 	out, err := process(ctx, r.lock, r.cfg.Workspace, "", toolEnv("", r.ghToken), "bash", script, action)
 	if out != "" {
-		r.log.Print(r.redact(out))
+		r.log.Info("housekeeping", "action", action, "output", r.redact(out))
 	}
 	if err != nil {
-		r.log.Printf("housekeeping: %s", r.redact(err.Error()))
+		r.log.Warn("housekeeping failed", "action", action, "error", r.redact(err.Error()))
 	}
 }

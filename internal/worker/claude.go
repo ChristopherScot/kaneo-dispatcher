@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,19 +25,12 @@ type claudeResult struct {
 	APIStatus int     `json:"api_error_status"`
 }
 
+// decodeClaude parses the final stream-json line. Only a complete result
+// event counts; any earlier event, or none at all, is an incomplete run.
 func decodeClaude(raw string) (claudeResult, error) {
 	var result claudeResult
 	if err := json.Unmarshal([]byte(raw), &result); err != nil {
-		// CLI diagnostics can precede its final single-line JSON result.
-		trimmed := strings.TrimSpace(raw)
-		newline := strings.LastIndexByte(trimmed, '\n')
-		if newline < 0 {
-			return result, fmt.Errorf("invalid Claude result: %w", err)
-		}
-		result = claudeResult{}
-		if err = json.Unmarshal([]byte(trimmed[newline+1:]), &result); err != nil {
-			return result, fmt.Errorf("invalid Claude result: %w", err)
-		}
+		return result, fmt.Errorf("invalid Claude result: %w", err)
 	}
 	if result.Type != "result" || result.IsError == nil || result.Result == nil {
 		return result, fmt.Errorf("incomplete Claude result")
@@ -130,10 +124,10 @@ func (r *runner) claudeWithAttempt(ctx context.Context, attempt func(context.Con
 		switch {
 		case (probe.quota() || probe.unavailableModel()) && r.cfg.Fallback != "" && r.cfg.Fallback != model:
 			model = r.cfg.Fallback
-			r.log.Printf("Claude model unavailable for this account; using %s", model)
+			r.log.Warn("Claude model unavailable for this account; using fallback", "model", model)
 		case probe.quota() && len(accounts) > 1:
 			accounts = accounts[1:]
-			r.log.Print("Claude probe confirmed work account quota; using personal account")
+			r.log.Warn("Claude probe confirmed work account quota; using personal account", "account", accounts[0].name)
 		default:
 			return "", err
 		}
@@ -161,13 +155,16 @@ func (r *runner) claudeWithAttempt(ctx context.Context, attempt func(context.Con
 				return "", fmt.Errorf("archive failed attempt result: %w", err)
 			}
 		}
-		r.log.Print("Claude account quota exhausted; retrying frozen prompt on personal account")
+		r.log.Warn("Claude account quota exhausted; retrying frozen prompt on next account", "account", accounts[i+1].name)
 	}
 	return "", fmt.Errorf("no Claude account attempted")
 }
 
 var oauthSecret = regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]+`)
 
+// claudeAttempt streams Claude's stream-json events to the log as they
+// arrive and judges the run only by its final result event. The archived
+// record keeps that final line: the full stream is already in the log.
 func (r *runner) claudeAttempt(ctx context.Context, account claudeAccount, model, attempt, input string, redact func(string) string) (claudeResult, error) {
 	prefix := filepath.Join(r.archive, "claude-"+attempt)
 	metadata, err := json.Marshal(struct {
@@ -180,26 +177,40 @@ func (r *runner) claudeAttempt(ctx context.Context, account claudeAccount, model
 	if err = writeNew(prefix+".request.json", metadata); err != nil {
 		return claudeResult{}, err
 	}
-	r.log.Printf("Claude %s: account=%s model=%s", attempt, account.name, model)
-	args := []string{"-p", "--output-format", "json", "--model", model, "--permission-mode", "acceptEdits", "--settings", r.cfg.Settings, "--add-dir", r.dir, "--add-dir", r.archive}
+	logger := r.log.With("attempt", attempt, "account", account.name, "model", model)
+	logger.Info("Claude attempt started")
+	// stream-json emits one event per line and ends with the same result
+	// object the json format prints; --verbose is what print mode requires
+	// to stream.
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--model", model, "--permission-mode", "acceptEdits", "--settings", r.cfg.Settings, "--add-dir", r.dir, "--add-dir", r.archive}
 	// Headless Claude waits for background jobs even after its final answer.
 	// Keep commanded work in the foreground: tool timeouts must stop the tool,
 	// not silently start a background build that outlives the stage's verdict.
 	env := toolEnv(account.token, r.ghToken)
 	env = append(env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1")
-	raw, processErr := process(ctx, r.lock, r.dir, input, env, "claude", args...)
+	last := ""
+	lines := &lineWriter{emit: func(line string, truncated bool) {
+		if strings.TrimSpace(line) == "" {
+			return
+		}
+		last = line
+		logClaudeEvent(logger, redact(line), truncated)
+	}}
+	processErr := supervise(ctx, r.lock, r.dir, input, env, lines, "claude", args...)
+	lines.Flush()
 	errorText := ""
 	if processErr != nil {
 		errorText = redact(processErr.Error())
+		logger.Error("Claude attempt failed", "error", errorText)
 	}
-	output, err := json.Marshal(struct{ Output, Error string }{redact(raw), errorText})
+	output, err := json.Marshal(struct{ Output, Error string }{redact(last), errorText})
 	if err != nil {
 		return claudeResult{}, err
 	}
 	if err = writeNew(prefix+".result.json", output); err != nil {
 		return claudeResult{}, err
 	}
-	result, decodeErr := decodeClaude(raw)
+	result, decodeErr := decodeClaude(last)
 	if decodeErr != nil {
 		result = claudeResult{}
 	}
@@ -216,10 +227,89 @@ func (r *runner) claudeAttempt(ctx context.Context, account claudeAccount, model
 		return result, fmt.Errorf("Claude process: %s", errorText)
 	}
 	if decodeErr != nil {
+		logger.Error("Claude attempt ended without a result event", "error", decodeErr.Error())
 		return claudeResult{}, decodeErr
 	}
 	if *result.IsError || (result.Subtype != "" && result.Subtype != "success") {
 		return result, fmt.Errorf("Claude reported failure: %s", redact(*result.Result))
 	}
 	return result, nil
+}
+
+// logClaudeEvent condenses one redacted stream-json line into a log entry.
+// Full tool inputs and results stay out of the log; the clipped previews are
+// enough to follow progress. Anything unparseable is logged as plain output.
+func logClaudeEvent(logger *slog.Logger, line string, truncated bool) {
+	if truncated {
+		logger.Warn("Claude output line exceeded 1 MiB; truncated", "text", clip(line, 500))
+		return
+	}
+	var event struct {
+		Type, Subtype, Model string
+		SessionID            string   `json:"session_id"`
+		IsError              *bool    `json:"is_error"`
+		DurationMS           int      `json:"duration_ms"`
+		NumTurns             int      `json:"num_turns"`
+		CostUSD              *float64 `json:"total_cost_usd"`
+		Message              struct{ Content json.RawMessage }
+	}
+	if err := json.Unmarshal([]byte(line), &event); err != nil || event.Type == "" {
+		logger.Info("Claude output", "text", clip(line, 2000))
+		return
+	}
+	switch event.Type {
+	case "system":
+		logger.Info("Claude session", "subtype", event.Subtype, "session", event.SessionID, "session_model", event.Model)
+	case "assistant", "user":
+		for _, block := range contentBlocks(event.Message.Content) {
+			switch block.Type {
+			case "text":
+				logger.Info("Claude", "text", clip(block.Text, 2000))
+			case "tool_use":
+				logger.Info("tool call", "tool", block.Name, "input", clip(string(block.Input), 1000))
+			case "tool_result":
+				text := ""
+				for _, inner := range contentBlocks(block.Content) {
+					text += inner.Text
+				}
+				logger.Info("tool result", "error", block.IsError, "bytes", len(text), "preview", clip(text, 500))
+			}
+		}
+	case "result":
+		attrs := []any{"subtype", event.Subtype, "turns", event.NumTurns, "duration_ms", event.DurationMS}
+		if event.IsError != nil {
+			attrs = append(attrs, "is_error", *event.IsError)
+		}
+		if event.CostUSD != nil {
+			attrs = append(attrs, "cost_usd", *event.CostUSD)
+		}
+		logger.Info("Claude result", attrs...)
+	default:
+		logger.Info("Claude event", "type", event.Type, "subtype", event.Subtype)
+	}
+}
+
+type contentBlock struct {
+	Type, Name, Text string
+	Input, Content   json.RawMessage
+	IsError          bool `json:"is_error"`
+}
+
+// contentBlocks accepts the two shapes message content takes: a plain string
+// or a list of typed blocks.
+func contentBlocks(raw json.RawMessage) []contentBlock {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return []contentBlock{{Type: "text", Text: text}}
+	}
+	var blocks []contentBlock
+	_ = json.Unmarshal(raw, &blocks)
+	return blocks
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + fmt.Sprintf(" [+%d bytes]", len(s)-n)
 }

@@ -438,6 +438,36 @@ and cancellation clean up each tool's process group. One Claude deadline covers
 model probing and account fallback; each attempt receives the same frozen
 prompt. Output and credential-redacted attempt records are bounded and archived.
 A nonzero exit or error result cannot produce a passing test/review verdict.
+
+### Execution output
+
+The worker logs one JSON line per event while it runs, to its own stdout, to
+`$NIGHTLY_STATE_DIR/<stage>-<command>.log`, and to the container's stdout when
+that is a different file. A session-pod worker is launched detached with its
+stdout on `/dev/null`, so the forward through PID 1 is how its lines reach
+`kubectl logs`; a foreground Job worker already owns the container's stdout
+and is not forwarded twice. Every line carries `task`, `stage`, `command`,
+`backend` (`KANEO_WORKER_BACKEND`, default `session`; set `job` in the
+ephemeral task image) and `host`. Claude lines add `attempt` (`probe`,
+`work`, `personal` or `login`), `account` and `model`.
+
+Claude runs with `--output-format stream-json`, so its assistant text, tool
+calls and tool results are logged as they happen, clipped to short previews,
+alongside stage progress: checkout, model and account fallback, author
+checkpointing, verdicts, CI polling, every dispatcher report and every
+failure. Redaction happens on whole lines, so a credential split across two
+pipe reads is still removed. A single output line is capped at 1 MiB. Only the
+final `result` event decides the run, exactly as before: an earlier event, a
+missing result, a cancelled or nonzero exit, or an error result all fail the
+attempt, and the archived `claude-<attempt>.result.json` keeps that final line
+rather than the whole stream. Loki collection of these lines is CLA-24's work;
+the dispatcher never reads them, and recovery does not depend on their presence.
+
+Session pods and ephemeral Jobs run this same binary and command protocol.
+Publishing a new worker build does not change a running Job: its pod spec is
+immutable, so it keeps the image digest and command it was created with.
+Rolling the active session pods to a new build is a separate, deliberate
+step; this change does not require it.
 Test verdict files live in the command archive, outside the repository.
 Worker Claude invocations set `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so a
 tool timeout stops the command instead of moving it into the background.

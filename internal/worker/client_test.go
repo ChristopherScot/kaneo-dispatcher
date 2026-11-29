@@ -2,8 +2,7 @@ package worker
 
 import (
 	"encoding/json"
-	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,7 +36,7 @@ func TestFrozenCommandAdmission(t *testing.T) {
 			}))
 			defer srv.Close()
 			root := t.TempDir()
-			r := runner{cfg: Config{Task: "t1", Command: "cmd1", Repo: p.Repo, Stage: p.Stage, DispatcherURL: srv.URL}, http: srv.Client(), key: "key", dir: filepath.Join(root, "repo"), archive: filepath.Join(root, "commands", "cmd1"), log: log.New(io.Discard, "", 0)}
+			r := runner{cfg: Config{Task: "t1", Command: "cmd1", Repo: p.Repo, Stage: p.Stage, DispatcherURL: srv.URL}, http: srv.Client(), key: "key", dir: filepath.Join(root, "repo"), archive: filepath.Join(root, "commands", "cmd1"), log: slog.New(slog.DiscardHandler)}
 			err := r.fetch(t.Context())
 			if scenario != "valid" {
 				if err == nil || r.payload.Version != 0 {
@@ -87,7 +86,7 @@ func TestReportsRequireExactAcknowledgment(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(ack)
 			}))
 			defer srv.Close()
-			r := runner{cfg: Config{DispatcherURL: srv.URL, Task: "t1", Command: "cmd1"}, http: srv.Client()}
+			r := runner{cfg: Config{DispatcherURL: srv.URL, Task: "t1", Command: "cmd1"}, http: srv.Client(), log: slog.New(slog.DiscardHandler)}
 			err := r.report(t.Context(), protocol.Report{Event: "author-started", PromptDigest: "hash"})
 			if (err == nil) != (scenario == "accepted") {
 				t.Fatalf("acknowledgment: %v", err)
@@ -117,7 +116,7 @@ func TestReviewProfileCommandRendering(t *testing.T) {
 	}))
 	defer srv.Close()
 	root := t.TempDir()
-	r := runner{cfg: Config{Task: command.Task, Command: command.Command, Repo: command.Repo, Stage: command.Stage, DispatcherURL: srv.URL}, http: srv.Client(), key: "key", dir: filepath.Join(root, "repo"), archive: filepath.Join(root, "commands", command.Command), log: log.New(io.Discard, "", 0)}
+	r := runner{cfg: Config{Task: command.Task, Command: command.Command, Repo: command.Repo, Stage: command.Stage, DispatcherURL: srv.URL}, http: srv.Client(), key: "key", dir: filepath.Join(root, "repo"), archive: filepath.Join(root, "commands", command.Command), log: slog.New(slog.DiscardHandler)}
 	if err := r.fetch(t.Context()); err != nil {
 		t.Fatal(err)
 	}

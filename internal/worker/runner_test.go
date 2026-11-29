@@ -2,8 +2,7 @@ package worker
 
 import (
 	"encoding/json"
-	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -72,7 +71,7 @@ func TestDirtyCheckoutPreservedAndReportedBlocked(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(protocol.Ack{Version: protocol.Version, Accepted: true, Task: report.Task, Command: report.Command, Event: report.Event})
 			}))
 			defer srv.Close()
-			r := runner{cfg: Config{Stage: "author", Task: "t1", Repo: p.Repo, Command: "cmd1", Owner: "owner", DispatcherURL: srv.URL}, http: srv.Client(), key: "key", dir: dir, archive: filepath.Join(root, "commands", "cmd1"), log: log.New(io.Discard, "", 0)}
+			r := runner{cfg: Config{Stage: "author", Task: "t1", Repo: p.Repo, Command: "cmd1", Owner: "owner", DispatcherURL: srv.URL}, http: srv.Client(), key: "key", dir: dir, archive: filepath.Join(root, "commands", "cmd1"), log: slog.New(slog.DiscardHandler)}
 			err = r.execute(t.Context())
 			if err == nil || !strings.Contains(err.Error(), "local edits preserved") {
 				t.Fatalf("lost checkout failure: %v", err)
