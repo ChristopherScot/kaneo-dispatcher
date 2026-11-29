@@ -102,7 +102,7 @@ func (r *runner) fetch(ctx context.Context) error {
 		return fmt.Errorf("unsupported execution contract")
 	}
 	var renderErr error
-	instructions := regexp.MustCompile(`\{\{([^{}]+)\}\}`).ReplaceAllStringFunc(p.Instructions+"\n"+p.DependencyInstructions, func(placeholder string) string {
+	instructions := regexp.MustCompile(`\{\{([^{}]+)\}\}`).ReplaceAllStringFunc(p.Instructions+"\n"+p.DependencyInstructions+"\n"+p.BlockedReviewInstructions, func(placeholder string) string {
 		switch placeholder {
 		case "{{workspace}}":
 			return r.dir

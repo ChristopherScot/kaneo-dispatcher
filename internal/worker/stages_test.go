@@ -205,6 +205,24 @@ esac`)
 	}
 }
 
+func TestIncompleteReviewHoldsWithoutAuthorRework(t *testing.T) {
+	r, reports := stageFixture(t, "merge", `printf '%s' '{"type":"result","is_error":false,"result":"Missing reviewer reference.\nVERDICT: BLOCKED"}'`, nil)
+	stageTool(t, r, "git", `printf head`)
+	stageTool(t, r, "gh", `case "$*" in
+ *'/check-runs?'*) printf '%s' '{"total_count":1,"check_runs":[{"status":"completed","conclusion":"success"}]}' ;;
+ *'/status'*) printf '%s' '{"statuses":[{"context":"nightly/integration","state":"success"}]}' ;;
+ 'pr comment '*) exit 1 ;;
+ *) exit 10 ;;
+esac`)
+	if err := r.merge(t.Context()); err == nil {
+		t.Fatal("expected failed GitHub comment")
+	}
+	got := reports()
+	if len(got) != 2 || got[0].Event != "note" || got[0].NoteKind != "" || !strings.Contains(got[0].Message, "Missing reviewer reference") || got[1].Event != "merge-blocked" {
+		t.Fatalf("incomplete review reports: %+v", got)
+	}
+}
+
 func TestMergeAuthorizationAndDurableReceipt(t *testing.T) {
 	for _, uncertain := range []bool{false, true} {
 		t.Run(fmt.Sprint("uncertain=", uncertain), func(t *testing.T) {

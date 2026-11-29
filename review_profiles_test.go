@@ -108,7 +108,7 @@ func TestProjectReviewProfileChangesOnlyMergeInstructions(t *testing.T) {
 		if strings.Contains(pokemon.Instructions, "go-idioms-reviewer") || !strings.Contains(pokemon.Instructions, "Focus on user-visible correctness") || !strings.Contains(pokemon.Instructions, "Focus on whether domain rules") {
 			t.Fatal("custom assignments or selected panel incorrect")
 		}
-		for _, text := range []string{"full original charter", "references are unavailable", "return NO-MERGE", "VERDICT: MERGE", "VERDICT: RISKY"} {
+		for _, text := range []string{"full original charter", "references are unavailable", "VERDICT: NO-MERGE", "VERDICT: MERGE", "VERDICT: RISKY"} {
 			if !strings.Contains(general.Instructions, text) || !strings.Contains(pokemon.Instructions, text) {
 				t.Fatalf("missing shared review contract %q", text)
 			}

@@ -193,11 +193,13 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 			return nil, fmt.Errorf("review template must contain exactly one review panel marker")
 		}
 		instructions = strings.Replace(instructions, reviewPanelMarker, d.review.panel, 1)
+		// Older workers ignore this extension and use the template's RISKY fallback.
+		payload.BlockedReviewInstructions = "For an incomplete review, use VERDICT: BLOCKED as the final line. Name the missing evidence and how to obtain it. Use RISKY for a completed review that needs a human risk decision."
 	}
 	if payload.RequiredBase != "" {
 		instructions += "\nThe prerequisite has merged into this repository. Merge the frozen default-branch commit " + payload.RequiredBase + " into the existing task branch, resolve any conflicts, and run the ticket checks on that result. Preserve the existing PR."
 	}
-	templateHash := digest(instructions + payload.DependencyInstructions)
+	templateHash := digest(instructions + payload.DependencyInstructions + payload.BlockedReviewInstructions)
 	// Only shared and reviewer assignment templates are substituted. The worker
 	// appends ticket/comment text as JSON data, without template processing.
 	payload.Instructions = strings.NewReplacer(

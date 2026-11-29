@@ -31,25 +31,26 @@ type Comment struct {
 }
 
 type Payload struct {
-	RequiredBase           string        `json:"requiredBase,omitempty"`
-	DependencyInstructions string        `json:"dependencyInstructions,omitempty"`
-	Siblings               []RelatedTask `json:"siblings,omitempty"`
-	Version                int           `json:"version"`
-	Task                   Task          `json:"task"`
-	Repo                   string        `json:"repo"`
-	Stage                  string        `json:"stage"`
-	Mode                   string        `json:"mode"`
-	Branch                 string        `json:"branch"`
-	Base                   string        `json:"base"`
-	BaseSHA                string        `json:"baseSHA"`
-	BranchSHA              string        `json:"branchSHA"`
-	PR                     int           `json:"pr"`
-	HeadSHA                string        `json:"headSHA"`
-	Reworks                int           `json:"reworks"`
-	TimeoutSeconds         int           `json:"timeoutSeconds"`
-	Result                 string        `json:"result"`
-	Instructions           string        `json:"instructions"`
-	Comments               []Comment     `json:"comments"`
+	RequiredBase              string        `json:"requiredBase,omitempty"`
+	BlockedReviewInstructions string        `json:"blockedReviewInstructions,omitempty"`
+	DependencyInstructions    string        `json:"dependencyInstructions,omitempty"`
+	Siblings                  []RelatedTask `json:"siblings,omitempty"`
+	Version                   int           `json:"version"`
+	Task                      Task          `json:"task"`
+	Repo                      string        `json:"repo"`
+	Stage                     string        `json:"stage"`
+	Mode                      string        `json:"mode"`
+	Branch                    string        `json:"branch"`
+	Base                      string        `json:"base"`
+	BaseSHA                   string        `json:"baseSHA"`
+	BranchSHA                 string        `json:"branchSHA"`
+	PR                        int           `json:"pr"`
+	HeadSHA                   string        `json:"headSHA"`
+	Reworks                   int           `json:"reworks"`
+	TimeoutSeconds            int           `json:"timeoutSeconds"`
+	Result                    string        `json:"result"`
+	Instructions              string        `json:"instructions"`
+	Comments                  []Comment     `json:"comments"`
 }
 
 // Dependency names an existing Kaneo task in the command's project.
