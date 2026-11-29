@@ -718,3 +718,16 @@ across rollbacks; old dispatcher/worker versions do not understand command state
 These changes have not been deployed or live-tested by this PR.
 
 Scaffold provenance: generated with `homelabctl init kaneo-dispatcher --runtime go-service --no-spec`; untouched output is commit `521e1db`. Placeholder route/client-floor tests were replaced with webhook and reconciliation tests. Set `HOMELAB_CHECKOUT` when running tests to verify the session-sleep contract across repositories.
+
+### Worker Job verification
+
+For homelab PRs touching the worker verification workflow or `claude-pods/`,
+the test command includes the `worker-job-evidence` artifact from the
+repository's Verify worker Job PR workflow. The dispatcher checks the repo, PR,
+head, workflow path and verifier source, artifact identity, digest and named
+results. The reviewer receives the test's frozen receipt and can inspect its
+Actions link. A changed head or ticket title/description requires a fresh test.
+Missing or unusable evidence holds the ticket with an explanation; a verified
+failing required check cannot authorize a merge. Changes to the verifier itself
+need independent review. Reading private workflow artifacts requires Actions
+read access for the dispatcher's GitHub credential.
