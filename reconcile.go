@@ -235,6 +235,23 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 		return cardResult{completed, line}, nil
 	}
 	if column == "needs-human-review" {
+		if !dryRun {
+			cm, err := d.commandStore(ctx)
+			if err != nil {
+				return cardResult{}, err
+			}
+			cmd, err := readCommand(cm, c.ID)
+			if err != nil {
+				return cardResult{}, err
+			}
+			if cmd != nil && cmd.Project == d.project && cmd.Change != nil && cmd.Change.Command == cmd.ID {
+				err := d.queueChange(ctx, cmd.Change)
+				if errors.Is(err, errCardChanged) {
+					return cardResult{}, nil
+				} // a later human hold needs its own decision
+				return cardResult{}, err
+			}
+		}
 		return cardResult{}, nil
 	}
 

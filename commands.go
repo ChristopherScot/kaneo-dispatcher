@@ -21,6 +21,7 @@ import (
 const commandMap = "kaneo-commands"
 
 type workerCommand struct {
+	Change              *operatorChange    `json:"change,omitempty"`
 	Verification        *verification      `json:"verification,omitempty"`
 	ResumeDependency    string             `json:"resumeDependency,omitempty"`
 	Handoff             *dependencyHandoff `json:"handoff,omitempty"`
@@ -142,11 +143,14 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 			command.ResumeDependency = old.ResumeDependency
 		}
 	}
-	command.Prompt, err = d.flow.snapshotPrompt(ctx, d, id, repo, command.Stage, command.ResumeDependency)
+	command.Prompt, err = d.flow.snapshotPrompt(ctx, d, id, repo, command.Stage, command.ResumeDependency, old != nil && old.Change != nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := d.bindVerification(ctx, command, old); err != nil {
+	if err = d.bindChange(ctx, command, old, cm, work); err == nil {
+		err = d.bindVerification(ctx, command, old)
+	}
+	if err != nil {
 		var hold evidenceHold
 		if errors.As(err, &hold) {
 			return nil, d.holdVerification(ctx, id, column, work, command.Stage, string(hold))
@@ -430,6 +434,21 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 				return d.refuseVerdict(ctx, command, report, "Ticket criteria changed during review. Return to In Review to test the revised scope.", false)
 			}
 		}
+		if report.Event == "merge-authorize" && command.Change != nil {
+			if command.MergePR != 0 {
+				return blocked("merge was already authorized; reconcile the recorded outcome")
+			}
+			if !command.Change.Merge {
+				return d.refuseVerdict(ctx, command, report, "The panel passed. The operator requested review of the revised PR before merge.", false)
+			}
+			if _, err := d.changeChecks(ctx, command.Change, report.SHA, time.Time{}); err != nil {
+				var hold evidenceHold
+				if errors.As(err, &hold) {
+					return d.refuseVerdict(ctx, command, report, string(hold), false)
+				}
+				return err
+			}
+		}
 		return d.authorizeGitHub(ctx, cm, report, command)
 	}
 	if report.Event == "merge-reverted" {
@@ -467,6 +486,22 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	if starting {
 		if err := d.validatePromptStart(ctx, command, report.PromptDigest); err != nil {
 			return err
+		}
+		if c := command.Change; c != nil {
+			var p promptPayload
+			if err := json.Unmarshal([]byte(command.Prompt.Payload), &p); err != nil {
+				return err
+			}
+			link := fmt.Sprintf("https://github.com/%s/pull/%d/checks?sha=%s", c.Repo, c.PR, p.HeadSHA)
+			if e := command.Verification; e != nil && e.Evidence != nil {
+				link = e.Evidence.RunURL
+			}
+			if len(c.RunLinks) > 0 {
+				link = strings.Join(command.Change.RunLinks, " ")
+			}
+			if err := d.verificationNote(ctx, report.Task, fmt.Sprintf("Operator change %s started (command %s). Revision %s. Checks: %s", command.Stage, command.ID, p.HeadSHA, link), false); err != nil {
+				return err
+			}
 		}
 		action = "start"
 	}
