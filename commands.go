@@ -627,6 +627,9 @@ func (d *dispatcher) authorizeGitHub(ctx context.Context, cm *corev1.ConfigMap, 
 		return err
 	}
 	if pr == nil || report.PR <= 0 || pr.Number != report.PR || report.SHA == "" || pr.Head.SHA != report.SHA {
+		if report.Event == "merge-authorize" && command.Verification != nil && command.MergePR == 0 {
+			return d.refuseVerdict(ctx, command, report, "GitHub's PR or head changed during review. Return to In Review for a fresh test.", false)
+		}
 		return blocked("PR or reviewed head changed")
 	}
 	repository, err := d.ownedRepository(ctx, command.Repo)

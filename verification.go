@@ -329,7 +329,7 @@ func (d *projectDispatcher) holdVerification(ctx context.Context, id, column str
 	return blocked("%s", reason)
 }
 
-func (d *projectDispatcher) verificationNote(ctx context.Context, id, text string, rework bool) error {
+func (d *dispatcher) verificationNote(ctx context.Context, id, text string, rework bool) error {
 	var acts []promptComment
 	if err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts); err != nil {
 		return err
@@ -347,7 +347,7 @@ func (d *projectDispatcher) verificationNote(ctx context.Context, id, text strin
 
 // Persist the normal terminal transition but refuse the original success or
 // authorization RPC. An accepted authorization response permits a GitHub write.
-func (d *projectDispatcher) refuseVerdict(ctx context.Context, cmd *workerCommand, report workerReport, reason string, rework bool) error {
+func (d *dispatcher) refuseVerdict(ctx context.Context, cmd *workerCommand, report workerReport, reason string, rework bool) error {
 	if cmd.Phase != "running" || cmd.MergePR != 0 {
 		return blocked("command cannot be redirected after merge authorization")
 	}

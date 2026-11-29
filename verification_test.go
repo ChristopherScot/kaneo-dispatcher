@@ -87,8 +87,12 @@ func TestFreezeWorkerEvidenceAcrossReview(t *testing.T) {
 }
 
 func TestVerifierRefusalTerminatesRunningCommand(t *testing.T) {
-	for _, stage := range []string{"test", "merge"} {
-		t.Run(stage, func(t *testing.T) {
+	for _, scenario := range []string{"test", "merge", "changed-head"} {
+		t.Run(scenario, func(t *testing.T) {
+			stage := scenario
+			if stage == "changed-head" {
+				stage = "merge"
+			}
 			f := newFixture(t)
 			column := "in-review"
 			if stage == "merge" {
@@ -116,6 +120,8 @@ func TestVerifierRefusalTerminatesRunningCommand(t *testing.T) {
 				}
 				report.Event = "test-succeeded"
 				want = "to-do"
+			} else if scenario == "changed-head" {
+				f.github.prs["TestOwner:fix/t1"] = openPR("new-head")
 			} else {
 				f.kaneo.tasks["t1"]["description"] = "changed while review was running"
 			}
