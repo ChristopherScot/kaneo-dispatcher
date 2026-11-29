@@ -119,8 +119,17 @@ printf '%s' '{"type":"result","is_error":false,"result":"finished oauth-token-pe
 			if strings.Contains(logs.String(), "oauth-token") {
 				t.Fatal("credential in logs")
 			}
-			if logs.find(t, map[string]any{"msg": "Claude attempt started", "attempt": "personal", "account": "personal", "model": "preferred"}) == nil {
-				t.Fatalf("fallback attempt missing its structured identity:\n%s", logs.String())
+			failed := "work"
+			if phase == "probe" {
+				failed = "probe"
+			}
+			for _, want := range []map[string]any{
+				{"msg": "Claude attempt failed", "level": "WARN", "attempt": failed, "account": "work", "model": "preferred", "api_error": "usage_limit_reached"},
+				{"msg": "Claude attempt started", "attempt": "personal", "account": "personal", "model": "preferred"},
+			} {
+				if logs.find(t, want) == nil {
+					t.Fatalf("log lacks %v:\n%s", want, logs.String())
+				}
 			}
 		})
 	}
@@ -174,6 +183,7 @@ sleep 0.2
 printf '%s\n' 'token-personal"},{"type":"tool_use","name":"Bash","input":{"command":"git push"}}]}}'
 printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"pushed","is_error":false}]}}'
 printf '%s\n' '{"type":"assistant","message":{"content":{"shape":"unknown"}}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"}]}}'
 while [ ! -f go ]; do sleep 0.05; done
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done oauth-token-personal","num_turns":2,"duration_ms":5,"total_cost_usd":0.01}'
 `)
@@ -184,6 +194,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 		defer close(done)
 		out, runErr = r.claude(t.Context())
 	}()
+	// A failed assertion below must not leave Claude writing into the
+	// temporary directory while it is removed; the cancelled context ends it.
+	t.Cleanup(func() { <-done })
 	deadline := time.Now().Add(4 * time.Second)
 	for logs.find(t, map[string]any{"msg": "Claude tool result"}) == nil {
 		if time.Now().After(deadline) {
@@ -209,6 +222,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 		{"msg": "Claude tool call", "tool": "Bash", "input": `{"command":"git push"}`},
 		{"msg": "Claude tool result", "is_error": false, "preview": "pushed"},
 		{"msg": "Claude output", "text": `{"type":"assistant","message":{"content":{"shape":"unknown"}}}`},
+		{"msg": "Claude content", "block_type": "thinking"},
 		{"msg": "Claude result", "subtype": "success", "is_error": false, "turns": 2.0, "cost_usd": 0.01},
 	} {
 		entry := logs.find(t, want)
@@ -259,11 +273,11 @@ func TestLineWriterSplitsAndBoundsLines(t *testing.T) {
 		}
 	}
 	w.Flush()
-	want := []string{"first line", "second", "third part", strings.Repeat("x", maxLine), "last"}
+	want := []string{"first line", "second", "", "third part", strings.Repeat("x", maxLine), "last"}
 	if !slices.Equal(got, want) {
 		t.Errorf("lines = %q, want %q", clipAll(got), clipAll(want))
 	}
-	if wantCut := []bool{false, false, false, true, false}; !slices.Equal(truncated, wantCut) {
+	if wantCut := []bool{false, false, false, false, true, false}; !slices.Equal(truncated, wantCut) {
 		t.Errorf("truncated = %v, want %v", truncated, wantCut)
 	}
 }

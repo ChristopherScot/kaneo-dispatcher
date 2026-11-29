@@ -447,8 +447,11 @@ that is a different file. A session-pod worker is launched detached with its
 stdout on `/dev/null`, so the forward through PID 1 is how its lines reach
 `kubectl logs`; a foreground Job worker already owns the container's stdout
 and is not forwarded twice. Every line carries `task`, `stage`, `command`,
-`backend` (`KANEO_WORKER_BACKEND`, default `session`; set `job` in the
-ephemeral task image) and `host`. Claude lines add `attempt` (`probe`,
+`backend` (`KANEO_WORKER_BACKEND`: `session` in the session-pod image, `job`
+in the ephemeral task image; an image that sets neither logs an empty value
+rather than a plausible wrong one) and `host`. Failed Claude attempts are
+logged with their attempt identity before any fallback, and the command's
+own failure is logged once more when the last attempt fails. Claude lines add `attempt` (`probe`,
 `work`, `personal` or `login`), `account` and `model`.
 
 Claude runs with `--output-format stream-json`, so its assistant text, tool

@@ -104,7 +104,7 @@ type claudeAttempter func(ctx context.Context, account claudeAccount, model, att
 // account quota permits a replay. Orchestration is separate from subprocess
 // execution so budget tests can advance a fake clock without depending on
 // shell startup or archive fsync latency.
-func (r *runner) claudeWithAttempt(ctx context.Context, attempt claudeAttempter) (string, error) {
+func (r *runner) claudeWithAttempt(ctx context.Context, run claudeAttempter) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(r.payload.TimeoutSeconds)*time.Second)
 	defer cancel()
 	accounts, err := r.claudeAccounts()
@@ -123,10 +123,17 @@ func (r *runner) claudeWithAttempt(ctx context.Context, attempt claudeAttempter)
 		return oauthSecret.ReplaceAllString(s, "[redacted]")
 	}
 	model := r.cfg.Model
+	// Each failed attempt is logged here with its structured identity. The
+	// command-level failure, if the attempt turns out to be the last, is a
+	// separate event that Run logs.
+	attemptFailed := func(attempt string, account claudeAccount, result claudeResult, err error) {
+		r.log.Warn("Claude attempt failed", "attempt", attempt, "account", account.name, "model", model, "api_error", result.APIError, "api_error_status", result.APIStatus, "error", redact(err.Error()))
+	}
 	probeCtx, probeCancel := context.WithTimeout(ctx, 120*time.Second)
-	probe, err := attempt(probeCtx, accounts[0], model, "probe", "Reply with exactly: OK", redact)
+	probe, err := run(probeCtx, accounts[0], model, "probe", "Reply with exactly: OK", redact)
 	probeCancel()
 	if err != nil {
+		attemptFailed("probe", accounts[0], probe, err)
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return "", err
 		}
@@ -142,7 +149,7 @@ func (r *runner) claudeWithAttempt(ctx context.Context, attempt claudeAttempter)
 		}
 	}
 	for i, account := range accounts {
-		result, err := attempt(ctx, account, model, account.name, r.prompt, redact)
+		result, err := run(ctx, account, model, account.name, r.prompt, redact)
 		text := ""
 		if result.Result != nil {
 			text = redact(*result.Result)
@@ -150,6 +157,7 @@ func (r *runner) claudeWithAttempt(ctx context.Context, attempt claudeAttempter)
 		if err == nil {
 			return text, nil
 		}
+		attemptFailed(account.name, account, result, err)
 		if ctx.Err() != nil {
 			return text, ctx.Err()
 		}
@@ -197,9 +205,11 @@ func (r *runner) claudeAttempt(ctx context.Context, account claudeAccount, model
 	// not silently start a background build that outlives the stage's verdict.
 	env := toolEnv(account.token, r.ghToken)
 	env = append(env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1")
-	// Errors are not logged here: they return to Run, which logs each command's
-	// failure once, so the attempt identity travels in the error text instead.
-	last, lastTruncated := "", false
+	// Errors are not logged here: claudeWithAttempt logs each failed attempt
+	// once. The identity also travels in the error text, which is what a
+	// dispatcher note shows a human.
+	var last string
+	var lastTruncated bool
 	lines := &lineWriter{emit: func(line string, truncated bool) {
 		if strings.TrimSpace(line) == "" {
 			return
@@ -255,15 +265,16 @@ func (r *runner) claudeAttempt(ctx context.Context, account claudeAccount, model
 
 // logClaudeEvent condenses one redacted stream-json line into a log entry.
 // Full tool inputs and results stay out of the log; the clipped previews are
-// enough to follow progress. A line, or message content, whose shape is not
-// recognized is logged as plain output rather than dropped.
+// enough to follow progress. A line, message content, or content block whose
+// shape is not recognized is still logged, so a schema change shows up
+// rather than silencing the log.
 func logClaudeEvent(logger *slog.Logger, line string) {
+	// The result fields are the ones decodeClaude judges; only this
+	// function's descriptive extras are declared here.
 	var event struct {
-		Type       string   `json:"type"`
-		Subtype    string   `json:"subtype"`
+		claudeResult
 		Model      string   `json:"model"`
 		SessionID  string   `json:"session_id"`
-		IsError    *bool    `json:"is_error"`
 		DurationMS int      `json:"duration_ms"`
 		NumTurns   int      `json:"num_turns"`
 		CostUSD    *float64 `json:"total_cost_usd"`
@@ -290,11 +301,13 @@ func logClaudeEvent(logger *slog.Logger, line string) {
 			case "tool_use":
 				logger.Info("Claude tool call", "tool", block.Name, "input", clip(string(block.Input), 1000))
 			case "tool_result":
-				text := ""
+				var text strings.Builder
 				for _, inner := range contentBlocks(block.Content) {
-					text += inner.Text
+					text.WriteString(inner.Text)
 				}
-				logger.Info("Claude tool result", "is_error", block.IsError, "bytes", len(text), "preview", clip(text, 500))
+				logger.Info("Claude tool result", "is_error", block.IsError, "bytes", text.Len(), "preview", clip(text.String(), 500))
+			default:
+				logger.Info("Claude content", "block_type", block.Type)
 			}
 		}
 	case "result":

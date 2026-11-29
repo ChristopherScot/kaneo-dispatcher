@@ -25,7 +25,9 @@ type Config struct {
 	Workspace, StateDir, Lock, LaunchAck, DispatcherURL                        string
 	APIKeyFile, GitTokenFile, ClaudeTokenDir, Settings, Model, Fallback, Owner string
 	// Backend names the execution backend in every log line: "session" for
-	// the long-lived session pods, "job" for an ephemeral Job.
+	// the long-lived session pods, "job" for an ephemeral Job. The image sets
+	// it; there is no default, so an image that forgets logs an empty value
+	// rather than a plausible wrong one.
 	Backend string
 }
 
@@ -38,7 +40,7 @@ func Environment(stage, task, repo, command string) Config {
 		ClaudeTokenDir: env("CLAUDE_TOKEN_DIR", "/run/secrets/claude"),
 		Settings:       env("NIGHTLY_SETTINGS", "/usr/local/share/claude-pods/prompts/nightly-settings.json"),
 		Model:          env("NIGHTLY_MODEL", "claude-fable-5-1"), Fallback: env("NIGHTLY_MODEL_FALLBACK", "opus"), Owner: env("KANEO_OWNER", "chris"),
-		Backend: env("KANEO_WORKER_BACKEND", "session")}
+		Backend: os.Getenv("KANEO_WORKER_BACKEND")}
 }
 func env(name, fallback string) string {
 	if s := os.Getenv(name); s != "" {

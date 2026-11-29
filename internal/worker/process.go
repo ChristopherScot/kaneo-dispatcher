@@ -26,8 +26,9 @@ func process(ctx context.Context, lock *os.File, dir, input string, env []string
 // supervise runs a tool in its own process group and delivers stdout to out
 // as it arrives, in pipe-sized chunks that can split a line or a secret. A
 // write error from out stops the tool. Writes to out happen on a background
-// goroutine, and supervise returns only after the last of them, so the caller
-// may read whatever out collected without further synchronization.
+// goroutine, and supervise returns only after the last of them returns, so
+// the caller may read whatever out collected without further
+// synchronization; a sink whose Write never returns holds supervise with it.
 // Cancellation and normal exit both clean up descendants before releasing
 // the worker's pod lock.
 func supervise(ctx context.Context, lock *os.File, dir, input string, env []string, out io.Writer, name string, args ...string) error {
@@ -129,10 +130,11 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 func (b *limitedBuffer) String() string { return b.buffer.String() }
 
-// lineWriter delivers each complete line to emit, so a secret split across
-// pipe reads is redacted whole. A line beyond maxLine is cut there, with the
-// rest of it dropped and truncated reported. Flush delivers an unterminated
-// final line; a tool that ends without a newline still yields its last line.
+// lineWriter delivers each newline-terminated line to emit, empty or not,
+// without its newline, so a secret split across pipe reads is redacted
+// whole. A line beyond maxLine is cut there, with the rest of it dropped and
+// truncated reported. Flush delivers an unterminated final line; a tool that
+// ends without a newline still yields its last line.
 type lineWriter struct {
 	emit     func(line string, truncated bool)
 	pending  []byte
@@ -143,31 +145,37 @@ const maxLine = 1 << 20
 
 func (w *lineWriter) Write(p []byte) (int, error) {
 	rest := p
-	for len(rest) > 0 {
+	for {
 		end := bytes.IndexByte(rest, '\n')
-		chunk := rest
-		if end >= 0 {
-			chunk = rest[:end]
-		}
-		if !w.dropping {
-			if room := maxLine - len(w.pending); len(chunk) > room {
-				chunk = chunk[:room]
-				w.dropping = true
-			}
-			w.pending = append(w.pending, chunk...)
-		}
 		if end < 0 {
-			break
+			w.take(rest)
+			return len(p), nil
 		}
-		w.Flush()
+		w.take(rest[:end])
+		w.deliver()
 		rest = rest[end+1:]
 	}
-	return len(p), nil
 }
+
+// take appends chunk to the pending line, keeping it within maxLine.
+func (w *lineWriter) take(chunk []byte) {
+	if w.dropping {
+		return
+	}
+	if room := maxLine - len(w.pending); len(chunk) > room {
+		chunk, w.dropping = chunk[:room], true
+	}
+	w.pending = append(w.pending, chunk...)
+}
+
 func (w *lineWriter) Flush() {
 	if len(w.pending) > 0 || w.dropping {
-		w.emit(string(w.pending), w.dropping)
+		w.deliver()
 	}
+}
+
+func (w *lineWriter) deliver() {
+	w.emit(string(w.pending), w.dropping)
 	w.pending, w.dropping = w.pending[:0], false
 }
 
