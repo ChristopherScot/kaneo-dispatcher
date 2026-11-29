@@ -447,9 +447,10 @@ that is a different file. A session-pod worker is launched detached with its
 stdout on `/dev/null`, so the forward through PID 1 is how its lines reach
 `kubectl logs`; a foreground Job worker already owns the container's stdout
 and is not forwarded twice. Every line carries `task`, `stage`, `command`,
-`backend` (`KANEO_WORKER_BACKEND`: `session` in the session-pod image, `job`
-in the ephemeral task image; an image that sets neither logs an empty value
-rather than a plausible wrong one) and `host`. Failed Claude attempts are
+`backend` (`KANEO_WORKER_BACKEND`: the dispatcher's session-pod launcher,
+`launch.sh`, sets `session`; whatever starts an ephemeral Job must set `job`,
+and until it does the field is empty rather than a plausible wrong value)
+and `host`. Failed Claude attempts are
 logged with their attempt identity before any fallback, and the command's
 own failure is logged once more when the last attempt fails. Claude lines add `attempt` (`probe`,
 `work`, `personal` or `login`), `account` and `model`.
@@ -459,7 +460,8 @@ calls and tool results are logged as they happen, clipped to short previews,
 alongside stage progress: checkout, model and account fallback, author
 checkpointing, verdicts, CI polling, every dispatcher report and every
 failure. Redaction happens on whole lines, so a credential split across two
-pipe reads is still removed. A single output line is capped at 1 MiB. Only the
+pipe reads is still removed. A single output line is capped at 1 MiB, and an
+attempt whose whole stream passes 64 MiB is stopped and fails. Only the
 final `result` event decides the run, exactly as before: an earlier event, a
 missing result, a cancelled or nonzero exit, or an error result all fail the
 attempt, and the archived `claude-<attempt>.result.json` keeps that final line

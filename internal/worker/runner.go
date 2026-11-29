@@ -25,9 +25,11 @@ type Config struct {
 	Workspace, StateDir, Lock, LaunchAck, DispatcherURL                        string
 	APIKeyFile, GitTokenFile, ClaudeTokenDir, Settings, Model, Fallback, Owner string
 	// Backend names the execution backend in every log line: "session" for
-	// the long-lived session pods, "job" for an ephemeral Job. The image sets
-	// it; there is no default, so an image that forgets logs an empty value
-	// rather than a plausible wrong one.
+	// the long-lived session pods, "job" for an ephemeral Job. It comes from
+	// KANEO_WORKER_BACKEND, which the dispatcher's launch.sh sets for session
+	// pods and a Job launcher must set itself. There is no default, so a
+	// launcher that forgets logs an empty value rather than a plausible wrong
+	// one.
 	Backend string
 }
 

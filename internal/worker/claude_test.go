@@ -265,6 +265,24 @@ sleep 30
 	}
 }
 
+// Claude's whole stream is bounded, not only each line: a run that keeps
+// printing is stopped and fails even if it would end with a success result.
+// The sleep makes a bound that reports without stopping Claude hit the
+// fixture's deadline instead.
+func TestClaudeStreamBeyondLimitFails(t *testing.T) {
+	r, _ := claudeFixture(t, successfulProbe+fmt.Sprintf(`
+head -c %d /dev/zero | tr '\0' x
+sleep 30
+printf '\n%%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"VERDICT: MERGE"}'
+`, maxStream+1))
+	out, err := r.claude(t.Context())
+	// The attempt error carries redacted text, not the wrapped sentinel.
+	want := fmt.Sprintf("%v: more than %d MiB", errOutputLimit, maxStream>>20)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("claude() = %q, %v; want error containing %q", out, err, want)
+	}
+}
+
 func TestLineWriterSplitsAndBoundsLines(t *testing.T) {
 	var got []string
 	var truncated []bool

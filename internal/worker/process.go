@@ -103,7 +103,7 @@ func supervise(ctx context.Context, lock *os.File, dir, input string, env []stri
 		}
 	}
 	if errors.Is(copyErr, errOutputLimit) {
-		return errors.Join(errOutputLimit, cleanupErr)
+		return errors.Join(copyErr, cleanupErr)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -119,7 +119,10 @@ func supervise(ctx context.Context, lock *os.File, dir, input string, env []stri
 
 const maxOutput = 8 << 20
 
-var errOutputLimit = fmt.Errorf("tool output exceeds %d MiB", maxOutput>>20)
+// The bounds that stop a tool, maxOutput and maxStream, wrap errOutputLimit;
+// a long line is truncated instead. errors.Is on it identifies an
+// overflow, which supervise reports instead of the cancellation it causes.
+var errOutputLimit = errors.New("tool output limit exceeded")
 
 // limitedBuffer refuses output beyond maxOutput; supervise then stops the
 // tool.
@@ -127,7 +130,7 @@ type limitedBuffer struct{ buffer bytes.Buffer }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if b.buffer.Len()+len(p) > maxOutput {
-		return 0, errOutputLimit
+		return 0, fmt.Errorf("%w: more than %d MiB", errOutputLimit, maxOutput>>20)
 	}
 	return b.buffer.Write(p)
 }
@@ -136,17 +139,29 @@ func (b *limitedBuffer) String() string { return b.buffer.String() }
 // lineWriter delivers each newline-terminated line to emit, empty or not,
 // without its newline, so a secret split across pipe reads is redacted
 // whole. A line beyond maxLine is cut there, with the rest of it dropped and
-// truncated reported. Flush delivers an unterminated final line; a tool that
-// ends without a newline still yields its last line.
+// truncated reported. The whole stream is bounded too: a Write that would take
+// it past maxStream bytes is refused whole with an error wrapping
+// errOutputLimit, which stops the tool. Flush delivers an unterminated final
+// line; a tool that ends without a newline still yields its last line.
 type lineWriter struct {
 	emit     func(line string, truncated bool)
 	pending  []byte
 	dropping bool
+	total    int
 }
 
 const maxLine = 1 << 20
 
+// maxStream is larger than maxOutput, which bounds one buffered document (a
+// tool's stdout or stderr), because a stream carries every event, tool
+// results included.
+const maxStream = 64 << 20
+
 func (w *lineWriter) Write(p []byte) (int, error) {
+	w.total += len(p)
+	if w.total > maxStream {
+		return 0, fmt.Errorf("%w: more than %d MiB", errOutputLimit, maxStream>>20)
+	}
 	rest := p
 	for {
 		end := bytes.IndexByte(rest, '\n')
