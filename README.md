@@ -731,3 +731,46 @@ Missing or unusable evidence holds the ticket with an explanation; a verified
 failing required check cannot authorize a merge. Changes to the verifier itself
 need independent review. Reading private workflow artifacts requires Actions
 read access for the dispatcher's GitHub credential.
+
+### Request a revision from Needs Human Review
+
+Use a GitHub SSH authentication key registered to the dispatcher's configured
+repository owner. The dispatcher verifies the SSH signature against that
+account's public keys. It refreshes the first 100 keys at most once per
+minute. The operator keeps the private key locally. This route works with the
+existing worker image and the normal author, test and specialist review stages.
+
+Prepare a decision for the task's internal Kaneo ID. This captures its current
+human-review visit, command, ticket criteria, PR and head. Inspect the ticket,
+original panel finding and PR before editing the decision.
+
+```sh
+scripts/operator-change prepare ~/.ssh/id_ed25519 TASK_ID | jq . > decision.json
+```
+
+Edit the following four fields. For a repeat of the worker credential finding
+on homelab PR #218, a decision might contain the following values. Use the
+actual filenames for the target revision.
+
+```json
+{
+  "change": "Mount the in-cluster token only in the worker container. Verify the reference init container has no token.",
+  "paths": ["claude-pods/worker/job.yaml"],
+  "workflows": ["verify-worker-job.yml"],
+  "mergeWhenVerified": true
+}
+```
+
+Set `mergeWhenVerified` to false to have the panel return the
+revised PR to a human following a pass.
+
+```sh
+scripts/operator-change submit ~/.ssh/id_ed25519 decision.json
+```
+
+Submit the same file again if the response is lost. The dispatcher retains
+one decision per hold and posts progress on the ticket. Each workflow must
+produce a successful pull-request run on the revised head. The specialist
+panel reviews that same revision before merge. A changed scope, failed
+condition or new material risk returns the card to a human. The existing
+parent workflow releases its next child after a confirmed merge.

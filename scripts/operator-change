@@ -1,0 +1,27 @@
+#!/bin/sh
+# Prepare a decision locally, edit it, then submit it with an operator key.
+set -eu
+if [ "$#" != 3 ]; then
+  echo 'usage: operator-change prepare SSH_KEY TASK_ID | operator-change submit SSH_KEY REQUEST.json' >&2
+  exit 2
+fi
+base=${DISPATCH_URL:-https://dispatch.home.chrisscotmartin.com}
+key=$2
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+case "$1" in
+  prepare)
+    jq -nc --arg task "$3" '{task:$task}' > "$dir/request"
+    endpoint=operator-change/prepare
+    namespace=kaneo-change-v1-prepare
+    ;;
+  submit)
+    cp "$3" "$dir/request"
+    endpoint=operator-change
+    namespace=kaneo-change-v1
+    ;;
+  *) echo 'expected prepare or submit' >&2; exit 2 ;;
+esac
+ssh-keygen -Y sign -n "$namespace" -f "$key" - < "$dir/request" > "$dir/signature"
+jq -nc --rawfile request "$dir/request" --rawfile signature "$dir/signature" '{request:$request,signature:$signature}' |
+  curl --silent --show-error --fail-with-body --header 'Content-Type: application/json' --data-binary @- "$base/$endpoint"

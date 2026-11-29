@@ -88,6 +88,7 @@ type waker func(ctx context.Context) error
 // the Secret behind them changes, so a rotated credential reaches a
 // running pod by replacing it.
 type dispatcher struct {
+	operatorKeys   operatorKeys
 	owner          string                   // GitHub owner allowed for all worker stages
 	branchPrefix   string                   // a stage branches from the task id; the sweep looks it up
 	projects       []projectConfig          // allowlist for new work

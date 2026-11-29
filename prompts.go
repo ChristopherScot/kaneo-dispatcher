@@ -36,7 +36,7 @@ func digest(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatcher, id, repo, stage, resumeDependency string) (*commandPrompt, error) {
+func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatcher, id, repo, stage, resumeDependency string, operatorRework bool) (*commandPrompt, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	payload := promptPayload{Version: 1, Repo: repo, Stage: stage, Branch: d.branchPrefix + id, Comments: []promptComment{}}
@@ -100,6 +100,8 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		payload.TimeoutSeconds, payload.Result = int((3 * time.Hour).Seconds()), "author-v1"
 		if payload.PR > 0 {
 			switch {
+			case operatorRework:
+				mode = "rework"
 			case payload.Reworks == 0 || resumeDependency != "":
 				// An open PR can contain unfinished work. Only an author
 				// execution may report completion; PR existence cannot.

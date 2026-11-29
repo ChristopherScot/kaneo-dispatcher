@@ -16,6 +16,7 @@ var ticketColumns = []string{"backlog", "to-do", "in-progress", "in-review", "me
 // Manual drags are observations, not permission for a worker to move a card.
 func newTicketFSM(initial string) *fsm.FSM {
 	return fsm.NewFSM(initial, fsm.Events{
+		{Name: "operator-change-request", Src: []string{"needs-human-review"}, Dst: "to-do"},
 		{Name: "child-queued", Src: []string{"backlog"}, Dst: "to-do"},
 		{Name: "backlog-promoted", Src: []string{"backlog"}, Dst: "to-do"},
 		{Name: "parent-started", Src: []string{"to-do"}, Dst: "in-progress"},
@@ -27,7 +28,7 @@ func newTicketFSM(initial string) *fsm.FSM {
 		{Name: "test-dependency", Src: []string{"in-review"}, Dst: "to-do"},
 		{Name: "merge-dependency", Src: []string{"mergeable"}, Dst: "to-do"},
 		{Name: "author-failed", Src: []string{"in-progress"}, Dst: "backlog"},
-		{Name: "author-blocked", Src: []string{"in-progress"}, Dst: "needs-human-review"},
+		{Name: "author-blocked", Src: []string{"to-do", "in-progress"}, Dst: "needs-human-review"},
 		{Name: "test-started", Src: []string{"in-review"}, Dst: "in-review"},
 		{Name: "test-succeeded", Src: []string{"in-review"}, Dst: "mergeable"},
 		{Name: "test-failed", Src: []string{"in-review"}, Dst: "to-do"},
