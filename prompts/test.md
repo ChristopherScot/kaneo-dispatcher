@@ -19,11 +19,12 @@ believes. That gap is what you exist to find. Where the three disagree with
 each other, that is itself a finding — say which one the code actually
 honours.
 
-Evaluate every acceptance requirement in the supplied ticket. A requirement
-that is still unmet means FAIL, even if the defect predates this PR or the PR
-description only claims to fix part of the ticket. Filing a follow-up issue
-does not waive that requirement. Unrelated pre-existing bugs can be reported
-separately without failing this change.
+Evaluate each criterion against the frozen ticket. A reproduced defect is FAIL,
+including when the PR only fixes part of the assigned requirement. When a
+necessary capability is unavailable or different children claim ownership of a
+criterion, explain the missing capability or scope decision and return BLOCKED.
+Report a concrete existing prerequisite through the dependency protocol. A
+follow-up issue alone does not waive a criterion.
 
 ## How to test
 

@@ -21,6 +21,7 @@ import (
 const commandMap = "kaneo-commands"
 
 type workerCommand struct {
+	Verification        *verification      `json:"verification,omitempty"`
 	ResumeDependency    string             `json:"resumeDependency,omitempty"`
 	Handoff             *dependencyHandoff `json:"handoff,omitempty"`
 	ReviewProfile       string             `json:"reviewProfile,omitempty"`
@@ -143,6 +144,13 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 	}
 	command.Prompt, err = d.flow.snapshotPrompt(ctx, d, id, repo, command.Stage, command.ResumeDependency)
 	if err != nil {
+		return nil, err
+	}
+	if err := d.bindVerification(ctx, command, old); err != nil {
+		var hold evidenceHold
+		if errors.As(err, &hold) {
+			return nil, d.holdVerification(ctx, id, column, work, command.Stage, string(hold))
+		}
 		return nil, err
 	}
 	if command.Stage == "merge" {
@@ -397,6 +405,11 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	if report.Event == command.Stage+"-dependency" {
 		return d.acceptDependency(ctx, cm, command, report)
 	}
+	if (report.Event == "test-succeeded" || report.Event == "merge-authorize") && command.Verification != nil {
+		if e := command.Verification.Evidence; e != nil && e.failed() {
+			return d.refuseVerdict(ctx, command, report, "A required check failed on the tested revision: "+e.RunURL, true)
+		}
+	}
 	switch report.Event {
 	case "note", "link":
 		if command.Phase != "running" && command.Phase != "finished" {
@@ -404,6 +417,19 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 		}
 		return d.workerArtifact(ctx, report)
 	case "merge-authorize", "merge-authorize-revert":
+		if report.Event == "merge-authorize" && command.Verification != nil {
+			var current promptTask
+			if err := d.kaneo(ctx, "/task/"+url.PathEscape(report.Task), &current); err != nil {
+				return err
+			}
+			v := command.Verification
+			if v.Repo != command.Repo || v.PR != report.PR || v.Head != report.SHA {
+				return d.refuseVerdict(ctx, command, report, "Reported PR or head differs from the tested revision. Return to In Review.", false)
+			}
+			if v.Criteria != criteriaHash(current) {
+				return d.refuseVerdict(ctx, command, report, "Ticket criteria changed during review. Return to In Review to test the revised scope.", false)
+			}
+		}
 		return d.authorizeGitHub(ctx, cm, report, command)
 	}
 	if report.Event == "merge-reverted" {
@@ -601,6 +627,9 @@ func (d *dispatcher) authorizeGitHub(ctx context.Context, cm *corev1.ConfigMap, 
 		return err
 	}
 	if pr == nil || report.PR <= 0 || pr.Number != report.PR || report.SHA == "" || pr.Head.SHA != report.SHA {
+		if report.Event == "merge-authorize" && command.Verification != nil && command.MergePR == 0 {
+			return d.refuseVerdict(ctx, command, report, "GitHub's PR or head changed during review. Return to In Review for a fresh test.", false)
+		}
 		return blocked("PR or reviewed head changed")
 	}
 	repository, err := d.ownedRepository(ctx, command.Repo)
