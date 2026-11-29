@@ -96,6 +96,12 @@ func (r *runner) claudeAccounts() ([]claudeAccount, error) {
 // The budget covers the probe and all account attempts. Every retry receives
 // the same immutable prompt; only confirmed account quota permits a replay.
 func (r *runner) claude(ctx context.Context) (string, error) {
+	return r.claudeWithAttempt(ctx, r.claudeAttempt)
+}
+
+// Separate orchestration from subprocess execution so budget tests can advance
+// a fake clock without depending on shell startup or archive fsync latency.
+func (r *runner) claudeWithAttempt(ctx context.Context, attempt func(context.Context, claudeAccount, string, string, string, func(string) string) (claudeResult, error)) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(r.payload.TimeoutSeconds)*time.Second)
 	defer cancel()
 	accounts, err := r.claudeAccounts()
@@ -115,7 +121,7 @@ func (r *runner) claude(ctx context.Context) (string, error) {
 	}
 	model := r.cfg.Model
 	probeCtx, probeCancel := context.WithTimeout(ctx, 120*time.Second)
-	probe, err := r.claudeAttempt(probeCtx, accounts[0], model, "probe", "Reply with exactly: OK", redact)
+	probe, err := attempt(probeCtx, accounts[0], model, "probe", "Reply with exactly: OK", redact)
 	probeCancel()
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -133,7 +139,7 @@ func (r *runner) claude(ctx context.Context) (string, error) {
 		}
 	}
 	for i, account := range accounts {
-		result, err := r.claudeAttempt(ctx, account, model, account.name, r.prompt, redact)
+		result, err := attempt(ctx, account, model, account.name, r.prompt, redact)
 		text := ""
 		if result.Result != nil {
 			text = redact(*result.Result)

@@ -8,8 +8,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -102,31 +104,46 @@ printf '%s' '{"type":"result","is_error":false,"result":"finished oauth-token-pe
 }
 
 func TestClaudeOneBudgetAcrossProbeAndAccounts(t *testing.T) {
-	r, _ := claudeFixture(t, `
-input=$(cat)
-if [ "$input" = 'Reply with exactly: OK' ]; then
- sleep 0.3
- printf '%s' '{"type":"result","is_error":false,"result":"OK"}'; exit
-fi
-if [ "$CLAUDE_CODE_OAUTH_TOKEN" = oauth-token ]; then
- sleep 0.3
- printf '%s' '{"type":"result","is_error":true,"api_error":"usage_limit_reached","result":"quota"}'; exit 1
-fi
-sleep 0.7
-printf '%s' '{"type":"result","is_error":false,"result":"late success"}'
-`)
+	r, _ := claudeFixture(t, "exit 99") // This test must not start a subprocess.
 	r.payload.TimeoutSeconds = 1
-	started := time.Now()
-	_, err := r.claude(t.Context())
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("claude error=%v, want deadline", err)
-	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("overall budget took %v", elapsed)
-	}
-	if _, err := os.Stat(filepath.Join(r.archive, "claude-personal.request.json")); err != nil {
-		t.Fatal("personal retry was not exercised", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		var attempts []string
+		_, err := r.claudeWithAttempt(t.Context(), func(ctx context.Context, _ claudeAccount, _, name, _ string, _ func(string) string) (claudeResult, error) {
+			attempts = append(attempts, name)
+			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(started.Add(time.Second)) {
+				t.Fatalf("%s deadline=%v, present=%t; want the original budget", name, deadline, ok)
+			}
+			switch name {
+			case "probe":
+				time.Sleep(300 * time.Millisecond)
+				return claudeResult{}, nil
+			case "work":
+				time.Sleep(300 * time.Millisecond)
+				quota := true
+				return claudeResult{IsError: &quota, APIError: "usage_limit_reached"}, errors.New("quota")
+			case "personal":
+				select {
+				case <-ctx.Done():
+					return claudeResult{}, ctx.Err()
+				case <-time.After(700 * time.Millisecond):
+					return claudeResult{}, nil
+				}
+			default:
+				t.Fatalf("unexpected attempt %q", name)
+				return claudeResult{}, nil
+			}
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("claude error=%v, want deadline", err)
+		}
+		if elapsed := time.Since(started); elapsed != time.Second {
+			t.Fatalf("overall budget took %v, want 1s of virtual time", elapsed)
+		}
+		if !slices.Equal(attempts, []string{"probe", "work", "personal"}) {
+			t.Fatalf("attempts=%v, want probe, work, personal", attempts)
+		}
+	})
 }
 
 func TestClaudeRejectsUnconfirmedQuotaAndErrorResults(t *testing.T) {
