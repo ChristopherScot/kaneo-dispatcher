@@ -128,7 +128,7 @@ printf '%s' '{"type":"result","is_error":false,"result":"finished oauth-token-pe
 				{"msg": "Claude attempt started", "attempt": "personal", "account": "personal", "model": "preferred"},
 			} {
 				if logs.find(t, want) == nil {
-					t.Fatalf("log lacks %v:\n%s", want, logs.String())
+					t.Errorf("log lacks %v:\n%s", want, logs.String())
 				}
 			}
 		})
@@ -182,6 +182,7 @@ printf '%s' '{"type":"assistant","message":{"content":[{"type":"text","text":"Pu
 sleep 0.2
 printf '%s\n' 'token-personal"},{"type":"tool_use","name":"Bash","input":{"command":"git push"}}]}}'
 printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"pushed","is_error":false}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"image","source":"data"}],"is_error":false}]}}'
 printf '%s\n' '{"type":"assistant","message":{"content":{"shape":"unknown"}}}'
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"}]}}'
 while [ ! -f go ]; do sleep 0.05; done
@@ -221,6 +222,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 		{"msg": "Claude text", "text": "Pushing with [redacted]"},
 		{"msg": "Claude tool call", "tool": "Bash", "input": `{"command":"git push"}`},
 		{"msg": "Claude tool result", "is_error": false, "preview": "pushed"},
+		{"msg": "Claude tool result", "is_error": false, "preview": `[{"type":"image","source":"data"}]`},
 		{"msg": "Claude output", "text": `{"type":"assistant","message":{"content":{"shape":"unknown"}}}`},
 		{"msg": "Claude content", "block_type": "thinking"},
 		{"msg": "Claude result", "subtype": "success", "is_error": false, "turns": 2.0, "cost_usd": 0.01},
@@ -267,18 +269,27 @@ func TestLineWriterSplitsAndBoundsLines(t *testing.T) {
 	var got []string
 	var truncated []bool
 	w := &lineWriter{emit: func(line string, cut bool) { got = append(got, line); truncated = append(truncated, cut) }}
-	for _, chunk := range []string{"first ", "line\nsecond\n\nthird", " part", "\n", strings.Repeat("x", maxLine+10), "tail\nlast"} {
+	for _, chunk := range []string{"first ", "line\nsecond\n\nthird", " part", "\n", strings.Repeat("x", maxLine+10), "tail\n", strings.Repeat("y", maxLine), "\nlast"} {
 		if _, err := w.Write([]byte(chunk)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	w.Flush()
-	want := []string{"first line", "second", "", "third part", strings.Repeat("x", maxLine), "last"}
+	want := []string{"first line", "second", "", "third part", strings.Repeat("x", maxLine), strings.Repeat("y", maxLine), "last"}
 	if !slices.Equal(got, want) {
 		t.Errorf("lines = %q, want %q", clipAll(got), clipAll(want))
 	}
-	if wantCut := []bool{false, false, false, false, true, false}; !slices.Equal(truncated, wantCut) {
+	if wantCut := []bool{false, false, false, false, true, false, false}; !slices.Equal(truncated, wantCut) {
 		t.Errorf("truncated = %v, want %v", truncated, wantCut)
+	}
+}
+
+func TestClipBacksUpToRuneBoundary(t *testing.T) {
+	if got, want := clip("héllo", 2), "h [+5 bytes]"; got != want {
+		t.Errorf("clip = %q, want %q", got, want)
+	}
+	if got := clip("héllo", 6); got != "héllo" {
+		t.Errorf("clip left a short string alone = %q", got)
 	}
 }
 

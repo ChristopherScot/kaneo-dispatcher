@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type claudeAccount struct{ name, token string }
@@ -29,6 +30,9 @@ type claudeResult struct {
 // event counts; any earlier event, or none at all, is an incomplete run.
 func decodeClaude(raw string) (claudeResult, error) {
 	var result claudeResult
+	if raw == "" {
+		return result, fmt.Errorf("no Claude result")
+	}
 	if err := json.Unmarshal([]byte(raw), &result); err != nil {
 		return result, fmt.Errorf("invalid Claude result: %w", err)
 	}
@@ -95,8 +99,8 @@ func (r *runner) claude(ctx context.Context) (string, error) {
 // A claudeAttempter runs one Claude invocation of input under ctx's deadline.
 // attempt names the archive files and log lines ("probe" or the account
 // name). The result is returned even alongside an error so the caller can
-// judge quota() and unavailableModel(); redact strips credentials from any
-// text the attempt records.
+// judge quota() and unavailableModel(); once ctx is done the error wraps
+// ctx.Err(). redact strips credentials from any text the attempt records.
 type claudeAttempter func(ctx context.Context, account claudeAccount, model, attempt, input string, redact func(string) string) (claudeResult, error)
 
 // claudeWithAttempt owns one budget covering the probe and every account
@@ -126,14 +130,14 @@ func (r *runner) claudeWithAttempt(ctx context.Context, run claudeAttempter) (st
 	// Each failed attempt is logged here with its structured identity. The
 	// command-level failure, if the attempt turns out to be the last, is a
 	// separate event that Run logs.
-	attemptFailed := func(attempt string, account claudeAccount, result claudeResult, err error) {
+	attemptFailed := func(attempt string, account claudeAccount, model string, result claudeResult, err error) {
 		r.log.Warn("Claude attempt failed", "attempt", attempt, "account", account.name, "model", model, "api_error", result.APIError, "api_error_status", result.APIStatus, "error", redact(err.Error()))
 	}
 	probeCtx, probeCancel := context.WithTimeout(ctx, 120*time.Second)
 	probe, err := run(probeCtx, accounts[0], model, "probe", "Reply with exactly: OK", redact)
 	probeCancel()
 	if err != nil {
-		attemptFailed("probe", accounts[0], probe, err)
+		attemptFailed("probe", accounts[0], model, probe, err)
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return "", err
 		}
@@ -157,9 +161,9 @@ func (r *runner) claudeWithAttempt(ctx context.Context, run claudeAttempter) (st
 		if err == nil {
 			return text, nil
 		}
-		attemptFailed(account.name, account, result, err)
+		attemptFailed(account.name, account, model, result, err)
 		if ctx.Err() != nil {
-			return text, ctx.Err()
+			return text, err
 		}
 		if !result.quota() || i+1 == len(accounts) {
 			return text, err
@@ -238,16 +242,16 @@ func (r *runner) claudeAttempt(ctx context.Context, account claudeAccount, model
 	if decodeErr != nil {
 		result = claudeResult{}
 	}
-	if ctx.Err() != nil {
-		return result, ctx.Err()
-	}
 	identity := fmt.Sprintf("Claude %s attempt (account %s, model %s)", attempt, account.name, model)
+	if ctx.Err() != nil {
+		return result, fmt.Errorf("%s: %w", identity, ctx.Err())
+	}
 	if processErr != nil {
 		// A signal, output overflow, or failed cleanup is not a quota retry, even
 		// if a partial result happened to contain an earlier quota response.
 		var exit *exec.ExitError
 		if !errors.As(processErr, &exit) || exit.ExitCode() < 0 {
-			return claudeResult{}, fmt.Errorf("%s: %s", identity, errorText)
+			result = claudeResult{}
 		}
 		return result, fmt.Errorf("%s: %s", identity, errorText)
 	}
@@ -305,7 +309,13 @@ func logClaudeEvent(logger *slog.Logger, line string) {
 				for _, inner := range contentBlocks(block.Content) {
 					text.WriteString(inner.Text)
 				}
-				logger.Info("Claude tool result", "is_error", block.IsError, "bytes", text.Len(), "preview", clip(text.String(), 500))
+				preview := text.String()
+				if preview == "" {
+					// Content of an unrecognized shape is shown raw rather than
+					// as a plausible empty result.
+					preview = string(block.Content)
+				}
+				logger.Info("Claude tool result", "is_error", block.IsError, "bytes", len(preview), "preview", clip(preview, 500))
 			default:
 				logger.Info("Claude content", "block_type", block.Type)
 			}
@@ -334,8 +344,8 @@ type contentBlock struct {
 }
 
 // contentBlocks accepts the two shapes message content takes: a plain string
-// or a list of typed blocks. Any other shape yields no blocks; the caller
-// logs the raw line instead, so a schema change shows up rather than
+// or a list of typed blocks. Any other shape yields no blocks, and callers
+// fall back to the raw content so a schema change shows up rather than
 // silencing the log.
 func contentBlocks(raw json.RawMessage) []contentBlock {
 	var text string
@@ -349,11 +359,14 @@ func contentBlocks(raw json.RawMessage) []contentBlock {
 	return blocks
 }
 
-// clip keeps at most n bytes of s, trimmed to a rune boundary, and notes how
-// many bytes were cut.
+// clip keeps at most n bytes of s, backing up to a rune boundary, and notes
+// how many bytes were cut.
 func clip(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return strings.ToValidUTF8(s[:n], "") + fmt.Sprintf(" [+%d bytes]", len(s)-n)
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + fmt.Sprintf(" [+%d bytes]", len(s)-n)
 }

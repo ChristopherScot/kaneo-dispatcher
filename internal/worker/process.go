@@ -117,13 +117,16 @@ func supervise(ctx context.Context, lock *os.File, dir, input string, env []stri
 	return nil
 }
 
-var errOutputLimit = errors.New("tool output exceeds 8 MiB")
+const maxOutput = 8 << 20
 
-// limitedBuffer refuses output beyond 8 MiB; supervise then stops the tool.
+var errOutputLimit = fmt.Errorf("tool output exceeds %d MiB", maxOutput>>20)
+
+// limitedBuffer refuses output beyond maxOutput; supervise then stops the
+// tool.
 type limitedBuffer struct{ buffer bytes.Buffer }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.buffer.Len()+len(p) > 8<<20 {
+	if b.buffer.Len()+len(p) > maxOutput {
 		return 0, errOutputLimit
 	}
 	return b.buffer.Write(p)
