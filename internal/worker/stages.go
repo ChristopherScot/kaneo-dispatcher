@@ -211,7 +211,6 @@ func (r *runner) test(ctx context.Context) (resultErr error) {
 	// The CLI may time out before emitting any JSON output. Carry the cause
 	// into both reports rather than publishing an empty quoted string.
 	if cause := errors.Join(runErr, verdictErr); cause != nil {
-		r.log.Error("test execution did not complete", "error", r.redact(cause.Error()))
 		text += "\nTest execution did not complete: " + cause.Error()
 	}
 	state := map[string]string{"PASS": "success", "FAIL": "failure", "BLOCKED": "error"}[verdict]

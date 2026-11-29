@@ -87,7 +87,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer file.Close()
 	writers := []io.Writer{os.Stdout, file}
-	if container := containerStdout(os.Stdout); container != nil {
+	if container := containerStdout(os.Stdout, "/proc/1/fd/1"); container != nil {
 		defer container.Close()
 		writers = append(writers, container)
 	}
@@ -112,23 +112,23 @@ func Run(ctx context.Context, cfg Config) error {
 // newLogger emits one JSON line per entry, each carrying the run's identity,
 // so retained logs can be filtered by ticket, stage, command or backend.
 func newLogger(w io.Writer, cfg Config) *slog.Logger {
-	host, _ := os.Hostname()
+	host, _ := os.Hostname() // An unknown host is logged as "".
 	return slog.New(slog.NewJSONHandler(w, nil)).With("task", cfg.Task, "stage", cfg.Stage, "command", cfg.Command, "backend", cfg.Backend, "host", host)
 }
 
-// containerStdout returns the container's stdout when it differs from the
-// worker's own. A session-pod worker is launched detached with stdout on
-// /dev/null, so its lines reach kubectl logs only through PID 1. A
-// foreground Job worker already writes there, and forwarding would print
-// every line twice.
-func containerStdout(stdout *os.File) *os.File {
-	container, err := os.OpenFile("/proc/1/fd/1", os.O_WRONLY, 0)
+// containerStdout opens the container's stdout, at path, when it is a
+// different file from the worker's own. A session-pod worker is launched
+// detached with stdout on /dev/null, so its lines reach kubectl logs only
+// through PID 1's stdout. A foreground Job worker already writes there, and
+// forwarding would print every line twice.
+func containerStdout(own *os.File, path string) *os.File {
+	container, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err != nil {
 		return nil
 	}
-	own, ownErr := stdout.Stat()
-	theirs, theirErr := container.Stat()
-	if ownErr == nil && theirErr == nil && os.SameFile(own, theirs) {
+	ours, oursErr := own.Stat()
+	theirs, theirsErr := container.Stat()
+	if oursErr == nil && theirsErr == nil && os.SameFile(ours, theirs) {
 		_ = container.Close()
 		return nil
 	}

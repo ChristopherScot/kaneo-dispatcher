@@ -25,8 +25,11 @@ func process(ctx context.Context, lock *os.File, dir, input string, env []string
 
 // supervise runs a tool in its own process group and delivers stdout to out
 // as it arrives, in pipe-sized chunks that can split a line or a secret. A
-// write error from out stops the tool. Cancellation and normal exit both
-// clean up descendants before releasing the worker's pod lock.
+// write error from out stops the tool. Writes to out happen on a background
+// goroutine, and supervise returns only after the last of them, so the caller
+// may read whatever out collected without further synchronization.
+// Cancellation and normal exit both clean up descendants before releasing
+// the worker's pod lock.
 func supervise(ctx context.Context, lock *os.File, dir, input string, env []string, out io.Writer, name string, args ...string) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,44 @@ import (
 
 	"github.com/ChristopherScot/kaneo-dispatcher/internal/protocol"
 )
+
+// A worker whose stdout already is the container's stdout must not forward
+// to it a second time; a detached worker must.
+func TestContainerStdoutForwardsOnlyWhenDistinct(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	// A pipe has no path, so expose the same open file through /proc.
+	shared := fmt.Sprintf("/proc/self/fd/%d", writer.Fd())
+	if container := containerStdout(writer, shared); container != nil {
+		container.Close()
+		t.Fatal("forwarded to the worker's own stdout")
+	}
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	container := containerStdout(null, shared)
+	if container == nil {
+		t.Fatal("detached worker lost the container's stdout")
+	}
+	defer container.Close()
+	if _, err := container.WriteString("forwarded\n"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 32)
+	n, err := reader.Read(buf)
+	if err != nil || string(buf[:n]) != "forwarded\n" {
+		t.Fatalf("container read %q, %v", buf[:n], err)
+	}
+	if containerStdout(null, filepath.Join(t.TempDir(), "missing")) != nil {
+		t.Fatal("missing container stdout was forwarded")
+	}
+}
 
 func TestDirtyCheckoutPreservedAndReportedBlocked(t *testing.T) {
 	for _, scenario := range []string{"note-accepted", "note-refused"} {

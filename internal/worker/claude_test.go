@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -118,16 +119,52 @@ printf '%s' '{"type":"result","is_error":false,"result":"finished oauth-token-pe
 			if strings.Contains(logs.String(), "oauth-token") {
 				t.Fatal("credential in logs")
 			}
-			if !strings.Contains(logs.String(), `"attempt":"personal","account":"personal","model":"preferred"`) {
+			if logs.find(t, map[string]any{"msg": "Claude attempt started", "attempt": "personal", "account": "personal", "model": "preferred"}) == nil {
 				t.Fatalf("fallback attempt missing its structured identity:\n%s", logs.String())
 			}
 		})
 	}
 }
 
+// entries decodes the JSON log lines written so far. Tests assert on fields,
+// not on the handler's byte layout.
+func (b *logBuffer) entries(t *testing.T) []map[string]any {
+	t.Helper()
+	var entries []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(b.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+// find returns the first entry carrying every field in want.
+func (b *logBuffer) find(t *testing.T, want map[string]any) map[string]any {
+	t.Helper()
+	for _, entry := range b.entries(t) {
+		matched := true
+		for key, value := range want {
+			if entry[key] != value {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return entry
+		}
+	}
+	return nil
+}
+
 // Every line carries the run's identity, and Claude's events reach the log
 // while Claude is still running. The fake cannot finish until the test has
-// seen its tool call in the log, so a worker that only logged the final
+// seen its tool result in the log, so a worker that only logged the final
 // result would hang here until the deadline. The token straddles two pipe
 // reads and must still be redacted whole.
 func TestClaudeStreamsRedactedEventsBeforeExit(t *testing.T) {
@@ -136,6 +173,7 @@ printf '%s' '{"type":"assistant","message":{"content":[{"type":"text","text":"Pu
 sleep 0.2
 printf '%s\n' 'token-personal"},{"type":"tool_use","name":"Bash","input":{"command":"git push"}}]}}'
 printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"pushed","is_error":false}]}}'
+printf '%s\n' '{"type":"assistant","message":{"content":{"shape":"unknown"}}}'
 while [ ! -f go ]; do sleep 0.05; done
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done oauth-token-personal","num_turns":2,"duration_ms":5,"total_cost_usd":0.01}'
 `)
@@ -147,7 +185,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 		out, runErr = r.claude(t.Context())
 	}()
 	deadline := time.Now().Add(4 * time.Second)
-	for !strings.Contains(logs.String(), `"msg":"tool result"`) {
+	for logs.find(t, map[string]any{"msg": "Claude tool result"}) == nil {
 		if time.Now().After(deadline) {
 			t.Fatalf("Claude events were not streamed before exit:\n%s", logs.String())
 		}
@@ -159,23 +197,33 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"d
 	}
 	<-done
 	if runErr != nil || out != "done [redacted]" {
-		t.Fatalf("claude = %q, %v", out, runErr)
+		t.Fatalf("claude() = %q, %v; want %q, nil", out, runErr, "done [redacted]")
 	}
-	if strings.Contains(early, "oauth-token") || !strings.Contains(early, "Pushing with [redacted]") {
-		t.Fatalf("split credential leaked or lost:\n%s", early)
+	if strings.Contains(early, "oauth-token") {
+		t.Fatalf("split credential leaked:\n%s", early)
 	}
-	for _, want := range []string{
-		`"task":"t1","stage":"author","command":"command1","backend":"job","host":`,
-		`"msg":"Claude attempt started"`, `"attempt":"work","account":"work","model":"preferred"`,
-		`"msg":"tool call"`, `"model":"preferred","tool":"Bash","input":"{\"command\":\"git push\"}"`,
-		`"msg":"tool result"`, `"preview":"pushed"`,
+	identity := map[string]any{"task": "t1", "stage": "author", "command": "command1", "backend": "job", "attempt": "work", "account": "work", "model": "preferred"}
+	for _, want := range []map[string]any{
+		{"msg": "Claude attempt started", "attempt": "work"},
+		{"msg": "Claude text", "text": "Pushing with [redacted]"},
+		{"msg": "Claude tool call", "tool": "Bash", "input": `{"command":"git push"}`},
+		{"msg": "Claude tool result", "is_error": false, "preview": "pushed"},
+		{"msg": "Claude output", "text": `{"type":"assistant","message":{"content":{"shape":"unknown"}}}`},
+		{"msg": "Claude result", "subtype": "success", "is_error": false, "turns": 2.0, "cost_usd": 0.01},
 	} {
-		if !strings.Contains(early, want) {
-			t.Errorf("streamed log lacks %s:\n%s", want, early)
+		entry := logs.find(t, want)
+		if entry == nil {
+			t.Errorf("log lacks %v:\n%s", want, logs.String())
+			continue
 		}
-	}
-	if !strings.Contains(logs.String(), `"attempt":"work","account":"work","model":"preferred","subtype":"success","turns":2,"duration_ms":5,"is_error":false,"cost_usd":0.01`) {
-		t.Fatalf("final result not summarized:\n%s", logs.String())
+		for key, value := range identity {
+			if entry[key] != value {
+				t.Errorf("%v: %s = %v, want %v", want["msg"], key, entry[key], value)
+			}
+		}
+		if _, ok := entry["host"]; !ok {
+			t.Errorf("%v lacks host", want["msg"])
+		}
 	}
 	raw, err := os.ReadFile(filepath.Join(r.archive, "claude-work.result.json"))
 	if err != nil || !strings.Contains(string(raw), `done [redacted]`) || strings.Contains(string(raw), "tool_use") {
@@ -194,12 +242,10 @@ sleep 30
 	r.payload.TimeoutSeconds = 1
 	out, err := r.claude(t.Context())
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("claude = %q, %v; want deadline", out, err)
+		t.Fatalf("claude() = %q, %v; want context.DeadlineExceeded", out, err)
 	}
-	for _, want := range []string{`"msg":"Claude"`, `"attempt":"work","account":"work","model":"preferred","text":"working"`, `"msg":"Claude attempt failed"`} {
-		if !strings.Contains(logs.String(), want) {
-			t.Fatalf("log lacks %s:\n%s", want, logs.String())
-		}
+	if logs.find(t, map[string]any{"msg": "Claude text", "attempt": "work", "text": "working"}) == nil {
+		t.Fatalf("streamed text missing from log:\n%s", logs.String())
 	}
 }
 
@@ -207,27 +253,22 @@ func TestLineWriterSplitsAndBoundsLines(t *testing.T) {
 	var got []string
 	var truncated []bool
 	w := &lineWriter{emit: func(line string, cut bool) { got = append(got, line); truncated = append(truncated, cut) }}
-	for _, chunk := range []string{"first ", "line\nsecond\n\nthird", " part", "\n"} {
+	for _, chunk := range []string{"first ", "line\nsecond\n\nthird", " part", "\n", strings.Repeat("x", maxLine+10), "tail\nlast"} {
 		if _, err := w.Write([]byte(chunk)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := w.Write([]byte(strings.Repeat("x", maxLine+10))); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte("tail\nlast")); err != nil {
-		t.Fatal(err)
-	}
 	w.Flush()
-	if len(got) != 5 || got[0] != "first line" || got[1] != "second" || got[2] != "third part" || len(got[3]) != maxLine || got[4] != "last" {
-		t.Fatalf("lines = %d %q", len(got), truncate(got))
+	want := []string{"first line", "second", "third part", strings.Repeat("x", maxLine), "last"}
+	if !slices.Equal(got, want) {
+		t.Errorf("lines = %q, want %q", clipAll(got), clipAll(want))
 	}
-	if !slices.Equal(truncated, []bool{false, false, false, true, false}) {
-		t.Fatalf("truncated = %v", truncated)
+	if wantCut := []bool{false, false, false, true, false}; !slices.Equal(truncated, wantCut) {
+		t.Errorf("truncated = %v, want %v", truncated, wantCut)
 	}
 }
 
-func truncate(lines []string) []string {
+func clipAll(lines []string) []string {
 	out := make([]string, len(lines))
 	for i, line := range lines {
 		out[i] = clip(line, 20)
