@@ -97,7 +97,7 @@ func TestReportsRequireExactAcknowledgment(t *testing.T) {
 }
 
 // The dispatcher test verifies that this fixture is its actual assembled custom
-// profile prompt. Exercise the existing worker without any new protocol fields.
+// profile prompt. Exercise the prompt the worker actually presents to the reviewer.
 func TestReviewProfileCommandRendering(t *testing.T) {
 	raw, err := os.ReadFile("../../testdata/review-profile-command.json")
 	if err != nil {
@@ -121,7 +121,7 @@ func TestReviewProfileCommandRendering(t *testing.T) {
 	if err := r.fetch(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"Review repo TestOwner/testrepo, task t1, branch fix/t1, head abc, PR 1.", "Workspace: " + r.dir, "Verdict: " + filepath.Join(r.archive, "verdict.txt"), "Preserve $KEEP_LITERAL", "Keep ticket {{repo}} and $TICKET literal.", "VERDICT: NO-MERGE"} {
+	for _, expected := range []string{"Review repo TestOwner/testrepo, task t1, branch fix/t1, head abc, PR 1.", "Workspace: " + r.dir, "Verdict: " + filepath.Join(r.archive, "verdict.txt"), "Preserve $KEEP_LITERAL", "Keep ticket {{repo}} and $TICKET literal.", "VERDICT: NO-MERGE", "VERDICT: BLOCKED"} {
 		if !strings.Contains(r.prompt, expected) {
 			t.Errorf("rendered profile missing %q", expected)
 		}

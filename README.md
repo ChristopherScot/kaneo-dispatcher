@@ -381,8 +381,10 @@ reviewers:
 Custom profiles select every listed agent in the declared order. Use the installed
 Claude agent names. Each assignment supplements that agent's full original charter
 and required reference material. Shared instructions require the coordinator to
-wait for all selected reviewers, assess their findings, and return `NO-MERGE` if
-a reviewer or its required references are unavailable or review is incomplete.
+wait for all selected reviewers and assess their findings. An incomplete review
+returns `BLOCKED` and goes to Needs Human Review with the missing evidence.
+Older workers use `RISKY` for that hold. Both preserve the author rework budget.
+After restoring access, return the card to Mergeable to rerun the review.
 Agent availability is checked by the coordinator; startup validates names and
 configuration, not the contents of worker installations. Per-reviewer completion
 receipts are not enforced by the command protocol.

@@ -56,10 +56,10 @@ func (r *runner) merge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := r.comment(ctx, "Nightly review (independent panel): "+decision+"\n\n"+r.evidence(text)); err != nil {
-		return err
-	}
+	commentErr := r.comment(ctx, "Nightly review (independent panel): "+decision+"\n\n"+r.evidence(text))
 	switch decision {
+	case "BLOCKED":
+		return errors.Join(commentErr, r.block(ctx, "Review could not finish. After restoring the missing evidence, return this card to Mergeable for a fresh review.\n\n"+r.evidence(text)))
 	case "RISKY":
 		if err := r.gh(ctx, nil, "label", "create", "risky", "--repo", r.cfg.Repo, "--color", "B60205", "--description", "Review requires a human decision", "--force"); err != nil {
 			r.log.Print("risk label: ", r.redact(err.Error()))
@@ -67,9 +67,15 @@ func (r *runner) merge(ctx context.Context) error {
 		if err := r.gh(ctx, nil, "pr", "edit", strconv.Itoa(r.payload.PR), "--repo", r.cfg.Repo, "--add-label", "risky"); err != nil {
 			r.log.Print("risk label: ", r.redact(err.Error()))
 		}
-		return r.block(ctx, "The review panel flagged this pull request's blast radius for a human decision.")
+		return errors.Join(commentErr, r.block(ctx, "The review panel flagged this pull request's blast radius for a human decision.\n\n"+r.evidence(text)))
 	case "NO-MERGE":
-		return r.rework(ctx, "The review panel declined the pull request.\n\n"+r.evidence(text))
+		return errors.Join(commentErr, r.rework(ctx, "The review panel declined the pull request.\n\n"+r.evidence(text)))
+	case "MERGE":
+		if commentErr != nil {
+			return commentErr
+		}
+	default:
+		return fmt.Errorf("unsupported review decision %q; merge held", decision)
 	}
 	method, err := r.mergeMethod(ctx)
 	if err != nil {
@@ -93,7 +99,7 @@ func mergeVerdict(text string) (string, error) {
 	fields := strings.Fields(last)
 	if len(fields) >= 2 && fields[0] == "VERDICT:" && (len(fields) == 2 || len(fields) >= 4 && fields[2] == "-") {
 		switch fields[1] {
-		case "MERGE", "NO-MERGE", "RISKY":
+		case "MERGE", "NO-MERGE", "RISKY", "BLOCKED":
 			return fields[1], nil
 		}
 	}
