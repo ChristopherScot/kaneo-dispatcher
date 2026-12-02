@@ -65,7 +65,7 @@ after the command's stage, repository, dependencies and column visit are checked
 - A running command gets `RECONCILE_STALE` (4h) before replacement is eligible.
 - Author execution (including resume and rework) has a three-hour budget,
   leaving time for checkpointing and reporting before that recovery window.
-  Test and merge-review execution retain their 45- and 30-minute budgets.
+  Tests have a 45-minute budget. Merge reviews have 60 minutes for specialists and 30 minutes for verification.
 - Moving a card invalidates the old command's visit, even when it returns to the
   same column. A replacement command invalidates the previous command ID.
 - Transitional claims and uncertain GitHub merges require explicit recovery;
@@ -168,6 +168,17 @@ GitHub credential. Each test command gets its own clone under
 removes its test checkout on exit. After an abrupt stop, the next test reclaims
 abandoned checkouts while holding the worker lock. Verdicts and logs stay in
 the separate command archive.
+Merge reviews use a private clone under `.nightly/merge-checkouts/<command>/`.
+Each required specialist runs in its own detached Git worktree at the frozen
+PR head. The worker archives its findings separately. A verifier checks every
+completed report from the private clone and issues the final verdict.
+Specialists share a 60-minute elapsed-time budget, with up to two running
+concurrently. Verification has a separate 30-minute budget. Both include
+model probes and account fallback. An incomplete or timed-out phase posts a
+reason to the card and holds the merge. A later merge command reclaims any
+interrupted review checkout under the same lock used for test cleanup.
+Deploy the worker supporting `merge-verdict-v2` before the dispatcher starts
+issuing it. The new worker still accepts previously frozen v1 reviews.
 Existing checkouts must point at the assigned repository;
 other checkouts and local work are preserved. Startup clone lists are optional
 workspace preparation, not dispatch permissions. GitHub token permissions still
@@ -383,16 +394,15 @@ reviewers:
       Flag changes that spread one business rule across multiple modules.
 ```
 
-Custom profiles select every listed agent in the declared order. Use the installed
-Claude agent names. Each assignment supplements that agent's full original charter
-and required reference material. Shared instructions require the coordinator to
-wait for all selected reviewers and assess their findings. An incomplete review
-returns `BLOCKED` and goes to Needs Human Review with the missing evidence.
-Older workers use `RISKY` for that hold. Both preserve the author rework budget.
-After restoring access, return the card to Mergeable to rerun the review.
-Agent availability is checked by the coordinator; startup validates names and
-configuration, not the contents of worker installations. Per-reviewer completion
-receipts are not enforced by the command protocol.
+Custom profiles run every listed specialist, with reports presented to the
+verifier in profile order. Use installed Claude agent names. Each assignment
+supplements the agent's full original charter and required reference material.
+The worker checks for a completed report from each selected agent before
+starting the verifier. An incomplete panel moves the card to Needs Human Review
+with the reason and preserves the author rework budget. After restoring the
+missing evidence, return the card to Mergeable to rerun the review.
+The command archive retains each specialist's prompt and findings and the
+verifier's prompt, including the paths of the reports it received.
 
 Profile and agent identifiers use lowercase letters, digits, `_` and `-`, starting
 with a letter or digit. `general` cannot be overridden. Startup rejects unknown
@@ -404,9 +414,7 @@ Dollar signs are literal. Ticket/comment text remains separate data.
 
 Profile files are embedded in the dispatcher binary. Build and deploy the dispatcher
 after editing them; select the profile in `config.yaml`, run `homelabctl render`,
-and deploy the generated configuration. Existing workers support these prompts
-without a worker image update, provided the selected agents and references are
-installed. The example above is opt-in; the shipped deployment keeps `general`.
+and deploy the generated configuration. Adding profiles requires the selected agents and references on the worker. The example above is opt-in; the shipped deployment keeps `general`.
 
 For the first profile-capable rollout, keep every project on `general` until all
 older dispatcher replicas are gone, then enable custom profiles. Older binaries
