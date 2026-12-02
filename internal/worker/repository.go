@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,4 +59,42 @@ func repositoryOriginMatches(origin, repo string) bool {
 		}
 	}
 	return false
+}
+
+// removeTestCheckouts operates only on the worker's reserved scratch tree.
+// A local Go module cache can contain read-only directories. Repair directory
+// permissions only on that failure path, without following links outside it.
+func removeTestCheckouts(path string) error {
+	removeErr := os.RemoveAll(path)
+	if !errors.Is(removeErr, fs.ErrPermission) {
+		return removeErr
+	}
+	// OpenRoot follows the final symlink. Only repair the actual directory
+	// whose removal failed, even if its name was replaced before open.
+	original, err := os.Lstat(path)
+	if err != nil || !original.IsDir() {
+		return removeErr
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(original, opened) {
+		return removeErr
+	}
+	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return root.Chmod(name, 0700)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(path)
 }
