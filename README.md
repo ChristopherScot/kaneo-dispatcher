@@ -163,7 +163,12 @@ There are no per-pod allowlists or unrestricted missing-list fallback.
 The dispatcher checks scope before scheduling, issuing commands, serving worker
 prompts, accepting starts, and authorizing merges/reverts. Workers clone a
 missing assigned repository after their start is authorized, using the existing
-GitHub credential. Existing checkouts must point at the assigned repository;
+GitHub credential. Each test command gets its own clone under
+`.nightly/test-checkouts/<command>/` on the workspace volume. The worker
+removes its test checkout on exit. After an abrupt stop, the next test reclaims
+abandoned checkouts while holding the worker lock. Verdicts and logs stay in
+the separate command archive.
+Existing checkouts must point at the assigned repository;
 other checkouts and local work are preserved. Startup clone lists are optional
 workspace preparation, not dispatch permissions. GitHub token permissions still
 apply, including access to private repositories.
@@ -450,7 +455,7 @@ verdict errors appear in both the GitHub report and the dispatcher note.
 An author or test run cancelled while Claude is running (SIGTERM from the pod's
 preStop hook) still finishes inside a bounded budget: the author commits dirty
 work as a `stash:` checkpoint and pushes it, then reports blocked with the
-interruption reason; the test stage resets its scratch and reports blocked once
+interruption reason; the test stage reports blocked once
 its GitHub status and comment are posted. Neither exits silently. The author's
 note names the pushed branch and SHA; moving the card back to To Do resumes
 from GitHub. A failed push is reported as such and the local checkout is kept.

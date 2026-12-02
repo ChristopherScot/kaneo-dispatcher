@@ -170,30 +170,13 @@ func (r *runner) authoredPR(ctx context.Context) (authoredPullRequest, error) {
 	return selected, nil
 }
 
-func (r *runner) test(ctx context.Context) (resultErr error) {
+func (r *runner) test(ctx context.Context) error {
 	text, runErr := r.claude(ctx)
 	ctx, cancel, runErr := shutdownBudget(ctx, runErr, 90*time.Second)
 	defer cancel()
 	if err := r.verifyHead(ctx); err != nil {
 		return errors.Join(err, r.block(ctx, "The test checkout changed; its verdict was refused."))
 	}
-	// checkout required a clean tree, so this removes only this test run's
-	// scratch work. Never reset a different commit or the author/reviewer tree.
-	// Scratch left behind would hold every later checkout, so the reset always
-	// gets its own budget rather than whatever reporting leaves of a shutdown's.
-	defer func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cleanCancel()
-		if err := r.verifyHead(cleanCtx); err != nil {
-			resultErr = errors.Join(resultErr, err)
-			return
-		}
-		_, err := r.git(cleanCtx, "reset", "--hard", "--quiet", r.payload.HeadSHA)
-		if err == nil {
-			_, err = r.git(cleanCtx, "clean", "-qfd")
-		}
-		resultErr = errors.Join(resultErr, err)
-	}()
 	if runErr == nil {
 		if handled, err := r.reportDependency(ctx); handled {
 			return err
