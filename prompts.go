@@ -20,6 +20,9 @@ import (
 //go:embed prompts/*.md
 var promptTemplates embed.FS
 
+//go:embed prompts/specialist.md
+var specialistTemplate string
+
 const reworkHeadline = "Sent back for rework"
 
 const maxPromptBytes = 64 << 10
@@ -132,8 +135,9 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		payload.TimeoutSeconds = 2700
 		payload.Result = "test-verdict-v1"
 		if stage == "merge" {
-			mode, payload.Result = "review", "merge-verdict-v1"
-			payload.TimeoutSeconds = 1800
+			mode, payload.Result = "review", "merge-verdict-v2"
+			payload.TimeoutSeconds = int((90 * time.Minute).Seconds())
+			payload.VerificationSeconds = int((30 * time.Minute).Seconds())
 		}
 	default:
 		return nil, fmt.Errorf("unknown stage %q", stage)
@@ -188,14 +192,9 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		}
 	}
 	if mode == "review" {
-		if d.review.name == "" || d.review.panel == "" {
+		if len(d.review.reviewers) == 0 {
 			return nil, fmt.Errorf("review profile not configured for project %s", d.project)
 		}
-		if strings.Count(instructions, reviewPanelMarker) != 1 {
-			return nil, fmt.Errorf("review template must contain exactly one review panel marker")
-		}
-		instructions = strings.Replace(instructions, reviewPanelMarker, d.review.panel, 1)
-		// Older workers ignore this extension and use the template's RISKY fallback.
 		payload.BlockedReviewInstructions = "For an incomplete review, use VERDICT: BLOCKED as the final line. Name the missing evidence and how to obtain it. Use RISKY for a completed review that needs a human risk decision."
 	}
 	if payload.RequiredBase != "" {
@@ -204,11 +203,20 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	templateHash := digest(instructions + payload.DependencyInstructions + payload.BlockedReviewInstructions)
 	// Only shared and reviewer assignment templates are substituted. The worker
 	// appends ticket/comment text as JSON data, without template processing.
-	payload.Instructions = strings.NewReplacer(
+	snapshot := strings.NewReplacer(
 		"{{task}}", id, "{{repo}}", repo, "{{branch}}", payload.Branch,
-		"{{head_sha}}", payload.HeadSHA, "{{pr}}", fmt.Sprint(payload.PR),
+		"{{head_sha}}", payload.HeadSHA, "{{base_sha}}", payload.BaseSHA, "{{pr}}", fmt.Sprint(payload.PR),
 		"{{board_url}}", envOr("KANEO_WEB_URL", "https://kaneo.home.chrisscotmartin.com"),
-	).Replace(instructions)
+	)
+	payload.Instructions = snapshot.Replace(instructions)
+	if mode == "review" {
+		payload.SpecialistInstructions = snapshot.Replace(specialistTemplate)
+		for _, reviewer := range d.review.reviewers {
+			reviewer.Prompt = snapshot.Replace(reviewer.Prompt)
+			payload.Reviewers = append(payload.Reviewers, reviewer)
+		}
+		templateHash = digest(templateHash + specialistTemplate + d.review.digest)
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err

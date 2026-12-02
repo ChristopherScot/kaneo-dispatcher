@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -102,13 +103,13 @@ func TestProjectReviewProfileChangesOnlyMergeInstructions(t *testing.T) {
 		}
 		general := reviewPayload(t, normal)
 		pokemon := reviewPayload(t, specific)
-		if !strings.Contains(general.Instructions, generalReviewPanel) {
+		if !slices.Equal(general.Reviewers, generalReviewers) {
 			t.Fatal("general lost existing Go/non-Go panel")
 		}
-		if strings.Contains(pokemon.Instructions, "go-idioms-reviewer") || !strings.Contains(pokemon.Instructions, "Focus on user-visible correctness") || !strings.Contains(pokemon.Instructions, "Focus on whether domain rules") {
+		if len(pokemon.Reviewers) != 2 || pokemon.Reviewers[0].Agent != "pragmatic-programmer-reviewer" || !strings.Contains(pokemon.Reviewers[0].Prompt, "Focus on user-visible correctness") || pokemon.Reviewers[1].Agent != "philosophy-of-software-design-reviewer" || !strings.Contains(pokemon.Reviewers[1].Prompt, "Focus on whether domain rules") {
 			t.Fatal("custom assignments or selected panel incorrect")
 		}
-		for _, text := range []string{"full original charter", "references are unavailable", "VERDICT: NO-MERGE", "VERDICT: MERGE", "VERDICT: RISKY"} {
+		for _, text := range []string{"VERDICT: NO-MERGE", "VERDICT: MERGE", "VERDICT: RISKY"} {
 			if !strings.Contains(general.Instructions, text) || !strings.Contains(pokemon.Instructions, text) {
 				t.Fatalf("missing shared review contract %q", text)
 			}
@@ -116,9 +117,7 @@ func TestProjectReviewProfileChangesOnlyMergeInstructions(t *testing.T) {
 		if normal.Digest == specific.Digest || normal.TemplateDigest == specific.TemplateDigest {
 			t.Fatal("profile not covered by prompt hashes")
 		}
-		if strings.Index(pokemon.Instructions, "pragmatic-programmer-reviewer") > strings.Index(pokemon.Instructions, "philosophy-of-software-design-reviewer") {
-			t.Fatal("reviewer order changed")
-		}
+
 	}
 }
 
@@ -187,7 +186,7 @@ func TestReviewProfileSnapshotSurvivesReconfigurationAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(reviewPayload(t, prompt).Instructions, generalReviewPanel) {
+	if !slices.Equal(reviewPayload(t, prompt).Reviewers, generalReviewers) {
 		t.Fatal("new command did not pick up changed profile")
 	}
 }

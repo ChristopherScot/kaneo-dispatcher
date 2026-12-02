@@ -61,10 +61,10 @@ func repositoryOriginMatches(origin, repo string) bool {
 	return false
 }
 
-// removeTestCheckouts operates only on the worker's reserved scratch tree.
+// removeCheckouts operates only on the worker's reserved scratch tree.
 // A local Go module cache can contain read-only directories. Repair directory
 // permissions only on that failure path, without following links outside it.
-func removeTestCheckouts(path string) error {
+func removeCheckouts(path string) error {
 	removeErr := os.RemoveAll(path)
 	if !errors.Is(removeErr, fs.ErrPermission) {
 		return removeErr

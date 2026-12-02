@@ -96,27 +96,14 @@ func (r *runner) fetch(ctx context.Context) error {
 	case "test":
 		valid = p.Result == "test-verdict-v1" && p.Mode == "test"
 	case "merge":
-		valid = p.Result == "merge-verdict-v1" && p.Mode == "review"
+		valid = p.Mode == "review" && (p.Result == "merge-verdict-v1" || validReviewPlan(p))
 	}
 	if !valid || (p.Stage != "author" && (p.PR <= 0 || p.HeadSHA == "" || p.HeadSHA != p.BranchSHA)) {
 		return fmt.Errorf("unsupported execution contract")
 	}
-	var renderErr error
-	instructions := regexp.MustCompile(`\{\{([^{}]+)\}\}`).ReplaceAllStringFunc(p.Instructions+"\n"+p.DependencyInstructions+"\n"+p.BlockedReviewInstructions, func(placeholder string) string {
-		switch placeholder {
-		case "{{workspace}}":
-			return r.dir
-		case "{{dependency_file}}":
-			return filepath.Join(r.archive, "dependency.json")
-		case "{{verdict_file}}":
-			return filepath.Join(r.archive, "verdict.txt")
-		default:
-			renderErr = fmt.Errorf("unknown local placeholder %s", placeholder)
-			return placeholder
-		}
-	})
-	if renderErr != nil {
-		return renderErr
+	instructions, err := r.renderLocal(p.Instructions + "\n" + p.DependencyInstructions + "\n" + p.BlockedReviewInstructions)
+	if err != nil {
+		return err
 	}
 	taskData, err := json.MarshalIndent(struct {
 		Task     protocol.Task          `json:"task"`
@@ -136,6 +123,25 @@ func (r *runner) fetch(ctx context.Context) error {
 			return err
 		}
 	}
+	r.ticketContext = string(taskData)
 	r.payload, r.prompt, r.digest = p, rendered, command.Prompt.Digest
 	return nil
+}
+
+func (r *runner) renderLocal(template string) (string, error) {
+	var renderErr error
+	instructions := regexp.MustCompile(`\{\{([^{}]+)\}\}`).ReplaceAllStringFunc(template, func(placeholder string) string {
+		switch placeholder {
+		case "{{workspace}}":
+			return r.dir
+		case "{{dependency_file}}":
+			return filepath.Join(r.archive, "dependency.json")
+		case "{{verdict_file}}":
+			return filepath.Join(r.archive, "verdict.txt")
+		default:
+			renderErr = fmt.Errorf("unknown local placeholder %s", placeholder)
+			return placeholder
+		}
+	})
+	return instructions, renderErr
 }

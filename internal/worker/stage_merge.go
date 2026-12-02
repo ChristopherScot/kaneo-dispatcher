@@ -40,8 +40,11 @@ func (r *runner) merge(ctx context.Context) error {
 	if state != "success" {
 		return fmt.Errorf("CI is %s; merge held", state)
 	}
-	text, err := r.claude(ctx)
+	text, err := r.review(ctx)
 	if err != nil {
+		if r.payload.Result == "merge-verdict-v2" && ctx.Err() == nil {
+			return errors.Join(err, r.block(ctx, "Review could not finish for "+r.payload.HeadSHA+": "+r.evidence(err.Error())))
+		}
 		// A cancelled review deliberately reports nothing: the dispatcher
 		// reissues the merge after its stale timeout, with no human needed.
 		return err
@@ -54,6 +57,9 @@ func (r *runner) merge(ctx context.Context) error {
 	}
 	decision, err := mergeVerdict(text)
 	if err != nil {
+		if r.payload.Result == "merge-verdict-v2" {
+			return errors.Join(err, r.block(ctx, "Final verification produced no valid verdict for "+r.payload.HeadSHA+". "+r.evidence(text)))
+		}
 		return err
 	}
 	commentErr := r.comment(ctx, "Nightly review (independent panel): "+decision+"\n\n"+r.evidence(text))

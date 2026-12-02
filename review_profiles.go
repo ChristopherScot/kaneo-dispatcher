@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"embed"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/ChristopherScot/kaneo-dispatcher/internal/protocol"
 	"gopkg.in/yaml.v3"
 )
 
@@ -17,29 +19,20 @@ import (
 var reviewProfileFiles embed.FS
 
 const generalReviewProfile = "general"
-const reviewPanelMarker = "{{review_panel}}"
 
-// Keep the default panel's language-dependent selection unchanged. Custom
-// profiles select every listed reviewer, without a separate condition language.
-const generalReviewPanel = `Invoke each of these subagents on the diff: go-idioms-reviewer,
-   100-go-mistakes-reviewer, pragmatic-programmer-reviewer,
-   philosophy-of-software-design-reviewer. (Non-Go repo: the latter two.)`
+var generalReviewers = []protocol.Reviewer{
+	{Agent: "go-idioms-reviewer", GoOnly: true},
+	{Agent: "100-go-mistakes-reviewer", GoOnly: true},
+	{Agent: "pragmatic-programmer-reviewer"},
+	{Agent: "philosophy-of-software-design-reviewer"},
+}
 
-// Loaded profiles contain only immutable strings. Source reviewer slices are
-// validated and rendered once at startup, not shared with command handlers.
 type reviewProfile struct {
-	name   string
-	digest string
-	panel  string
+	name, digest string
+	reviewers    []protocol.Reviewer
 }
-
-type reviewerAssignment struct {
-	Agent  string `yaml:"agent"`
-	Prompt string `yaml:"prompt"`
-}
-
 type reviewProfileSource struct {
-	Reviewers []reviewerAssignment `yaml:"reviewers"`
+	Reviewers []protocol.Reviewer `yaml:"reviewers"`
 }
 
 var profileIdentifier = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -62,8 +55,12 @@ func validateReviewerPrompt(prompt string) error {
 }
 
 func loadReviewProfiles(files fs.FS) (map[string]reviewProfile, error) {
+	general, err := json.Marshal(generalReviewers)
+	if err != nil {
+		return nil, err
+	}
 	profiles := map[string]reviewProfile{
-		generalReviewProfile: {name: generalReviewProfile, digest: digest(generalReviewPanel), panel: generalReviewPanel},
+		generalReviewProfile: {name: generalReviewProfile, digest: digest(string(general)), reviewers: generalReviewers},
 	}
 	paths, err := fs.Glob(files, "review-profiles/*.yaml")
 	if err != nil {
@@ -91,8 +88,6 @@ func loadReviewProfiles(files fs.FS) (map[string]reviewProfile, error) {
 			return nil, fmt.Errorf("review profile %q has no reviewers", name)
 		}
 		seen := make(map[string]bool, len(source.Reviewers))
-		var panel strings.Builder
-		panel.WriteString("Invoke every specialist listed below on the diff, giving each its own assignment:\n")
 		for _, reviewer := range source.Reviewers {
 			if !profileIdentifier.MatchString(reviewer.Agent) {
 				return nil, fmt.Errorf("review profile %q has invalid agent %q", name, reviewer.Agent)
@@ -104,12 +99,8 @@ func loadReviewProfiles(files fs.FS) (map[string]reviewProfile, error) {
 			if err := validateReviewerPrompt(reviewer.Prompt); err != nil {
 				return nil, fmt.Errorf("review profile %q agent %q: %w", name, reviewer.Agent, err)
 			}
-			fmt.Fprintf(&panel, "\n   - %s\n", reviewer.Agent)
-			for _, line := range strings.Split(strings.TrimSpace(reviewer.Prompt), "\n") {
-				fmt.Fprintf(&panel, "     %s\n", line)
-			}
 		}
-		profiles[name] = reviewProfile{name: name, digest: digest(string(raw)), panel: strings.TrimSuffix(panel.String(), "\n")}
+		profiles[name] = reviewProfile{name: name, digest: digest(string(raw)), reviewers: source.Reviewers}
 	}
 	return profiles, nil
 }
