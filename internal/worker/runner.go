@@ -56,6 +56,7 @@ type runner struct {
 	cfg                                        Config
 	http                                       *http.Client
 	key, ghToken, dir, archive, prompt, digest string
+	ticketContext, agent                       string
 	payload                                    protocol.Payload
 	log                                        *slog.Logger
 }
@@ -157,7 +158,17 @@ func (r *runner) redact(s string) string {
 	}
 	return s
 }
-func (r *runner) execute(ctx context.Context) error {
+func (r *runner) execute(ctx context.Context) (resultErr error) {
+	// fetch renders the prompt with the actual working directory. Create the
+	// private directory only after the dispatcher accepts the command.
+	var scratchRoot string
+	if r.cfg.Stage == "test" || r.cfg.Stage == "merge" {
+		scratchRoot = filepath.Join(r.cfg.StateDir, r.cfg.Stage+"-checkouts")
+		r.dir = filepath.Join(scratchRoot, r.cfg.Command, filepath.Base(r.cfg.Repo))
+		if r.cfg.Stage == "merge" {
+			r.dir = filepath.Join(scratchRoot, r.cfg.Command, "checkout")
+		}
+	}
 	if err := r.fetch(ctx); err != nil {
 		return err
 	}
@@ -171,7 +182,25 @@ func (r *runner) execute(ctx context.Context) error {
 		}
 		return r.outcome(ctx, "blocked")
 	}
-	setupErr := r.ensureRepository(ctx)
+	var setupErr error
+	if scratchRoot != "" {
+		// Run holds the pod's worker lock. Reclaim the previous command's
+		// disposable clone if the process died before its defer could run.
+		setupErr = removeCheckouts(scratchRoot)
+		if setupErr == nil {
+			setupErr = os.MkdirAll(filepath.Dir(r.dir), 0700)
+		}
+		if setupErr == nil {
+			defer func() {
+				if err := removeCheckouts(scratchRoot); err != nil {
+					resultErr = errors.Join(resultErr, fmt.Errorf("remove private checkout: %w", err))
+				}
+			}()
+		}
+	}
+	if setupErr == nil {
+		setupErr = r.ensureRepository(ctx)
+	}
 	if setupErr == nil {
 		setupErr = r.checkout(ctx)
 	}

@@ -95,38 +95,15 @@ func (d *dispatcher) fetchWorkerEvidence(ctx context.Context, p promptPayload, e
 			return nil, evidenceHold("The PR changes the approved CI verifier. Independently review the verifier before relying on its result.")
 		}
 	}
-	var runs struct {
-		Runs []struct {
-			ID                       int64
-			Status, Conclusion, Path string
-			SHA                      string `json:"head_sha"`
-			HeadRepo                 struct {
-				FullName string `json:"full_name"`
-			} `json:"head_repository"`
-			PRs []struct{ Number int } `json:"pull_requests"`
-		} `json:"workflow_runs"`
-	}
-	if err := d.github(ctx, root+"/actions/workflows/verify-worker-job.yml/runs?event=pull_request&per_page=100&head_sha="+url.QueryEscape(p.HeadSHA), &runs); err != nil {
+	run, err := d.latestPRRun(ctx, p.Repo, p.PR, p.HeadSHA, "verify-worker-job.yml")
+	if err != nil {
 		return nil, err
 	}
-	for _, run := range runs.Runs {
-		if run.Path != verificationWorkflow || run.SHA != p.HeadSHA || !strings.EqualFold(run.HeadRepo.FullName, p.Repo) {
-			continue
-		}
-		samePR := false
-		for _, pr := range run.PRs {
-			if pr.Number == p.PR {
-				samePR = true
-				break
-			}
-		}
-		if !samePR {
-			continue
-		}
+	if run != nil {
 		if run.Status != "completed" {
 			return nil, blocked("waiting for worker verification run %d", run.ID)
 		}
-		link := fmt.Sprintf("https://github.com/%s/actions/runs/%d", p.Repo, run.ID)
+		link := run.link(p.Repo)
 		var arts struct {
 			Artifacts []struct {
 				ID      int64
@@ -259,6 +236,9 @@ func (d *projectDispatcher) bindVerification(ctx context.Context, cmd, old *work
 		return err
 	}
 	v := &verification{Repo: p.Repo, PR: p.PR, Head: p.HeadSHA, Criteria: criteriaHash(p.Task)}
+	if cmd.Stage == "merge" && old != nil && old.Phase == basePending && old.Verification == nil {
+		return evidenceHold("The pending base update has no passing test receipt. Return the card to In Review to test its current head.")
+	}
 	if cmd.Stage == "merge" && old != nil && old.Verification != nil {
 		if !old.Verification.matches(p) {
 			return evidenceHold("The ticket criteria, PR or tested revision changed. Return the card to In Review to test the current contract.")
@@ -362,4 +342,38 @@ func (d *dispatcher) refuseVerdict(ctx context.Context, cmd *workerCommand, repo
 		return err
 	}
 	return blocked("%s", reason)
+}
+
+type prWorkflowRun struct {
+	ID                       int64
+	Status, Conclusion, Path string
+	SHA                      string `json:"head_sha"`
+	HeadRepo                 struct {
+		FullName string `json:"full_name"`
+	} `json:"head_repository"`
+	PRs []struct{ Number int } `json:"pull_requests"`
+}
+
+func (r *prWorkflowRun) link(repo string) string {
+	return fmt.Sprintf("https://github.com/%s/actions/runs/%d", repo, r.ID)
+}
+func (d *dispatcher) latestPRRun(ctx context.Context, repo string, pr int, head, workflow string) (*prWorkflowRun, error) {
+	var response struct {
+		Runs []prWorkflowRun `json:"workflow_runs"`
+	}
+	if err := d.github(ctx, "/repos/"+repo+"/actions/workflows/"+workflow+"/runs?event=pull_request&per_page=100&head_sha="+url.QueryEscape(head), &response); err != nil {
+		return nil, err
+	}
+	for i := range response.Runs {
+		r := &response.Runs[i]
+		if r.ID <= 0 || r.Path != ".github/workflows/"+workflow || r.SHA != head || !strings.EqualFold(r.HeadRepo.FullName, repo) {
+			continue
+		}
+		for _, p := range r.PRs {
+			if p.Number == pr {
+				return r, nil
+			}
+		}
+	}
+	return nil, nil
 }

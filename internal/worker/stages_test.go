@@ -126,8 +126,8 @@ esac`)
 				t.Fatal(err)
 			}
 			log := string(raw)
-			if !strings.Contains(log, "state=error") || strings.Contains(log, "state=success") || !strings.Contains(log, "git clean -qfd") || !strings.Contains(log, "--remove-label tested-fail") {
-				t.Fatalf("incorrect status, label, or missing cleanup: %s", log)
+			if !strings.Contains(log, "state=error") || strings.Contains(log, "state=success") || !strings.Contains(log, "--remove-label tested-fail") {
+				t.Fatalf("incorrect status or label: %s", log)
 			}
 			comment, err := os.ReadFile(filepath.Join(r.archive, "comment.txt"))
 			if err != nil || !strings.Contains(string(comment), tc.reason) {
@@ -137,7 +137,7 @@ esac`)
 	}
 }
 
-func TestCancelledTestCleansUpAndReportsBlocked(t *testing.T) {
+func TestCancelledTestReportsBlocked(t *testing.T) {
 	r, reports := stageFixture(t, "test", `touch scratch; sleep 5`, nil)
 	stageTool(t, r, "git", `if [ "$1" = rev-parse ]; then printf head; fi`)
 	stageTool(t, r, "gh", `printf '{}'`)
@@ -166,8 +166,8 @@ func TestCancelledTestCleansUpAndReportsBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	log := string(raw)
-	if !strings.Contains(log, "state=error") || strings.Contains(log, "state=success") || !strings.Contains(log, "git clean -qfd") {
-		t.Fatalf("tools after cancellation = %s, want state=error and git clean -qfd without state=success", log)
+	if !strings.Contains(log, "state=error") || strings.Contains(log, "state=success") {
+		t.Fatalf("tools after cancellation = %s, want state=error without state=success", log)
 	}
 }
 

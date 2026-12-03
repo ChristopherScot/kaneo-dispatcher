@@ -204,6 +204,12 @@ func (r *runner) claudeAttempt(ctx context.Context, account claudeAccount, model
 	// object the json format prints; --verbose is what print mode requires
 	// to stream.
 	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--model", model, "--permission-mode", "acceptEdits", "--settings", r.cfg.Settings, "--add-dir", r.dir, "--add-dir", r.archive}
+	if r.agent != "" && attempt != "probe" {
+		args = append(args, "--agent", r.agent)
+	}
+	if r.payload.Result == "merge-verdict-v2" {
+		args = append(args, "--disallowedTools", "Agent", "Task")
+	}
 	// Headless Claude waits for background jobs even after its final answer.
 	// Keep commanded work in the foreground: tool timeouts must stop the tool,
 	// not silently start a background build that outlives the stage's verdict.

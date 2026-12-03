@@ -120,8 +120,12 @@ func TestReviewProfileCommandRendering(t *testing.T) {
 	if err := r.fetch(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	assignment, err := r.renderLocal(r.payload.Reviewers[0].Prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, expected := range []string{"Review repo TestOwner/testrepo, task t1, branch fix/t1, head abc, PR 1.", "Workspace: " + r.dir, "Verdict: " + filepath.Join(r.archive, "verdict.txt"), "Preserve $KEEP_LITERAL", "Keep ticket {{repo}} and $TICKET literal.", "VERDICT: NO-MERGE", "VERDICT: BLOCKED"} {
-		if !strings.Contains(r.prompt, expected) {
+		if !strings.Contains(r.prompt+assignment, expected) {
 			t.Errorf("rendered profile missing %q", expected)
 		}
 	}

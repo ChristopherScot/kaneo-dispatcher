@@ -3,8 +3,10 @@ module github.com/ChristopherScot/kaneo-dispatcher
 go 1.27
 
 require (
+	github.com/hiddeco/sshsig v0.2.0
 	github.com/looplab/fsm v1.0.4
 	github.com/prometheus/client_golang v1.25.0
+	golang.org/x/crypto v0.58.0
 	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
 	k8s.io/api v0.31.14

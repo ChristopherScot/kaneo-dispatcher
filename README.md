@@ -65,7 +65,7 @@ after the command's stage, repository, dependencies and column visit are checked
 - A running command gets `RECONCILE_STALE` (4h) before replacement is eligible.
 - Author execution (including resume and rework) has a three-hour budget,
   leaving time for checkpointing and reporting before that recovery window.
-  Test and merge-review execution retain their 45- and 30-minute budgets.
+  Tests have a 45-minute budget. Merge reviews have 60 minutes for specialists and 30 minutes for verification.
 - Moving a card invalidates the old command's visit, even when it returns to the
   same column. A replacement command invalidates the previous command ID.
 - Transitional claims and uncertain GitHub merges require explicit recovery;
@@ -163,7 +163,23 @@ There are no per-pod allowlists or unrestricted missing-list fallback.
 The dispatcher checks scope before scheduling, issuing commands, serving worker
 prompts, accepting starts, and authorizing merges/reverts. Workers clone a
 missing assigned repository after their start is authorized, using the existing
-GitHub credential. Existing checkouts must point at the assigned repository;
+GitHub credential. Each test command gets its own clone under
+`.nightly/test-checkouts/<command>/` on the workspace volume. The worker
+removes its test checkout on exit. After an abrupt stop, the next test reclaims
+abandoned checkouts while holding the worker lock. Verdicts and logs stay in
+the separate command archive.
+Merge reviews use a private clone under `.nightly/merge-checkouts/<command>/`.
+Each required specialist runs in its own detached Git worktree at the frozen
+PR head. The worker archives its findings separately. A verifier checks every
+completed report from the private clone and issues the final verdict.
+Specialists share a 60-minute elapsed-time budget, with up to two running
+concurrently. Verification has a separate 30-minute budget. Both include
+model probes and account fallback. An incomplete or timed-out phase posts a
+reason to the card and holds the merge. A later merge command reclaims any
+interrupted review checkout under the same lock used for test cleanup.
+Deploy the worker supporting `merge-verdict-v2` before the dispatcher starts
+issuing it. The new worker still accepts previously frozen v1 reviews.
+Existing checkouts must point at the assigned repository;
 other checkouts and local work are preserved. Startup clone lists are optional
 workspace preparation, not dispatch permissions. GitHub token permissions still
 apply, including access to private repositories.
@@ -378,16 +394,15 @@ reviewers:
       Flag changes that spread one business rule across multiple modules.
 ```
 
-Custom profiles select every listed agent in the declared order. Use the installed
-Claude agent names. Each assignment supplements that agent's full original charter
-and required reference material. Shared instructions require the coordinator to
-wait for all selected reviewers and assess their findings. An incomplete review
-returns `BLOCKED` and goes to Needs Human Review with the missing evidence.
-Older workers use `RISKY` for that hold. Both preserve the author rework budget.
-After restoring access, return the card to Mergeable to rerun the review.
-Agent availability is checked by the coordinator; startup validates names and
-configuration, not the contents of worker installations. Per-reviewer completion
-receipts are not enforced by the command protocol.
+Custom profiles run every listed specialist, with reports presented to the
+verifier in profile order. Use installed Claude agent names. Each assignment
+supplements the agent's full original charter and required reference material.
+The worker checks for a completed report from each selected agent before
+starting the verifier. An incomplete panel moves the card to Needs Human Review
+with the reason and preserves the author rework budget. After restoring the
+missing evidence, return the card to Mergeable to rerun the review.
+The command archive retains each specialist's prompt and findings and the
+verifier's prompt, including the paths of the reports it received.
 
 Profile and agent identifiers use lowercase letters, digits, `_` and `-`, starting
 with a letter or digit. `general` cannot be overridden. Startup rejects unknown
@@ -399,9 +414,7 @@ Dollar signs are literal. Ticket/comment text remains separate data.
 
 Profile files are embedded in the dispatcher binary. Build and deploy the dispatcher
 after editing them; select the profile in `config.yaml`, run `homelabctl render`,
-and deploy the generated configuration. Existing workers support these prompts
-without a worker image update, provided the selected agents and references are
-installed. The example above is opt-in; the shipped deployment keeps `general`.
+and deploy the generated configuration. Adding profiles requires the selected agents and references on the worker. The example above is opt-in; the shipped deployment keeps `general`.
 
 For the first profile-capable rollout, keep every project on `general` until all
 older dispatcher replicas are gone, then enable custom profiles. Older binaries
@@ -485,7 +498,7 @@ verdict errors appear in both the GitHub report and the dispatcher note.
 An author or test run cancelled while Claude is running (SIGTERM from the pod's
 preStop hook) still finishes inside a bounded budget: the author commits dirty
 work as a `stash:` checkpoint and pushes it, then reports blocked with the
-interruption reason; the test stage resets its scratch and reports blocked once
+interruption reason; the test stage reports blocked once
 its GitHub status and comment are posted. Neither exits silently. The author's
 note names the pushed branch and SHA; moving the card back to To Do resumes
 from GitHub. A failed push is reported as such and the local checkout is kept.
@@ -766,3 +779,57 @@ Missing or unusable evidence holds the ticket with an explanation; a verified
 failing required check cannot authorize a merge. Changes to the verifier itself
 need independent review. Reading private workflow artifacts requires Actions
 read access for the dispatcher's GitHub credential.
+
+### Keeping a PR current with its base
+
+Before testing, panel review and merge authorization, the dispatcher checks
+whether the PR head contains the current default-branch commit. A stale head
+returns to To Do for the author to merge the base into the existing branch,
+resolve conflicts, run checks and push. Testing and the panel run on the
+updated head. The dispatcher records the repair separately from product
+defects. Two automatic base updates are available in a continuous repair
+chain. Further base drift goes to Needs Human Review. If a signed revision needs a base
+update, the dispatcher holds it for a new operator decision.
+
+### Request a revision from Needs Human Review
+
+Use a GitHub SSH authentication key registered to the dispatcher's configured
+repository owner. The dispatcher verifies the SSH signature against that
+account's public keys. It refreshes the first 100 keys at most once per
+minute. The operator keeps the private key locally. This route works with the
+existing worker image and the normal author, test and specialist review stages.
+
+Prepare a decision for the task's internal Kaneo ID. This captures its current
+human-review visit, command, ticket criteria, PR and head. Inspect the ticket,
+original panel finding and PR before editing the decision.
+
+```sh
+scripts/operator-change prepare ~/.ssh/id_ed25519 TASK_ID | jq . > decision.json
+```
+
+Edit the following four fields. For a repeat of the worker credential finding
+on homelab PR #218, a decision might contain the following values. Use the
+actual filenames for the target revision.
+
+```json
+{
+  "change": "Mount the in-cluster token only in the worker container. Verify the reference init container has no token.",
+  "paths": ["claude-pods/worker/job.yaml"],
+  "workflows": ["verify-worker-job.yml"],
+  "mergeWhenVerified": true
+}
+```
+
+Set `mergeWhenVerified` to false to have the panel return the
+revised PR to a human following a pass.
+
+```sh
+scripts/operator-change submit ~/.ssh/id_ed25519 decision.json
+```
+
+Submit the same file again if the response is lost. The dispatcher retains
+one decision per hold and posts progress on the ticket. Each workflow must
+produce a successful pull-request run on the revised head. The specialist
+panel reviews that same revision before merge. A changed scope, failed
+condition or new material risk returns the card to a human. The existing
+parent workflow releases its next child after a confirmed merge.

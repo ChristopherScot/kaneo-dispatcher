@@ -30,7 +30,17 @@ type Comment struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+// Reviewer is one required specialist in the frozen merge command.
+type Reviewer struct {
+	Agent  string `json:"agent" yaml:"agent"`
+	Prompt string `json:"prompt" yaml:"prompt"`
+	GoOnly bool   `json:"goOnly,omitempty" yaml:"-"`
+}
+
 type Payload struct {
+	SpecialistInstructions    string        `json:"specialistInstructions,omitempty"`
+	Reviewers                 []Reviewer    `json:"reviewers,omitempty"`
+	VerificationSeconds       int           `json:"verificationSeconds,omitempty"`
 	RequiredBase              string        `json:"requiredBase,omitempty"`
 	BlockedReviewInstructions string        `json:"blockedReviewInstructions,omitempty"`
 	DependencyInstructions    string        `json:"dependencyInstructions,omitempty"`

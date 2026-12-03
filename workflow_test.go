@@ -70,7 +70,9 @@ func workflowStore(t *testing.T) typedcorev1.ConfigMapInterface {
 		_ = json.NewEncoder(w).Encode(stored)
 	}))
 	t.Cleanup(srv.Close)
-	client, err := typedcorev1.NewForConfig(&rest.Config{Host: srv.URL})
+	// The localhost store exercises resourceVersion conflicts. Client-side QPS
+	// throttling only adds wall-clock waits to each workflow transition.
+	client, err := typedcorev1.NewForConfig(&rest.Config{Host: srv.URL, QPS: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
