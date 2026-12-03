@@ -236,6 +236,9 @@ func (d *projectDispatcher) bindVerification(ctx context.Context, cmd, old *work
 		return err
 	}
 	v := &verification{Repo: p.Repo, PR: p.PR, Head: p.HeadSHA, Criteria: criteriaHash(p.Task)}
+	if cmd.Stage == "merge" && old != nil && old.Phase == basePending && old.Verification == nil {
+		return evidenceHold("The pending base update has no passing test receipt. Return the card to In Review to test its current head.")
+	}
 	if cmd.Stage == "merge" && old != nil && old.Verification != nil {
 		if !old.Verification.matches(p) {
 			return evidenceHold("The ticket criteria, PR or tested revision changed. Return the card to In Review to test the current contract.")

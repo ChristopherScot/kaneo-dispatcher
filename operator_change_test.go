@@ -108,7 +108,7 @@ func TestOperatorRevisionOfSequentialChild(t *testing.T) {
 					if scenario == "out of scope" {
 						path = "infra/rbac.yaml"
 					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"status": "ahead", "files": []map[string]string{{"filename": path}}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": "ahead", "behind_by": 0, "files": []map[string]string{{"filename": path}}})
 				case strings.Contains(r.URL.Path, "/contents/"):
 					_ = json.NewEncoder(w).Encode(map[string]string{"sha": "workflow-blob"})
 				case strings.Contains(r.URL.Path, "/actions/workflows/"):

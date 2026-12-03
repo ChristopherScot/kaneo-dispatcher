@@ -8,7 +8,10 @@ import (
 	"github.com/looplab/fsm"
 )
 
-const dependencyPending = "yielding"
+const (
+	dependencyPending = "yielding"
+	basePending       = "base-pending"
+)
 
 var ticketColumns = []string{"backlog", "to-do", "in-progress", "in-review", "mergeable", "needs-human-review", "done"}
 
@@ -16,6 +19,8 @@ var ticketColumns = []string{"backlog", "to-do", "in-progress", "in-review", "me
 // Manual drags are observations, not permission for a worker to move a card.
 func newTicketFSM(initial string) *fsm.FSM {
 	return fsm.NewFSM(initial, fsm.Events{
+		{Name: "base-sync-needed", Src: []string{"in-review", "mergeable"}, Dst: "to-do"},
+		{Name: "base-sync-held", Src: []string{"in-review", "mergeable"}, Dst: "needs-human-review"},
 		{Name: "operator-change-request", Src: []string{"needs-human-review"}, Dst: "to-do"},
 		{Name: "child-queued", Src: []string{"backlog"}, Dst: "to-do"},
 		{Name: "backlog-promoted", Src: []string{"backlog"}, Dst: "to-do"},
@@ -67,6 +72,7 @@ func newObservationFSM(initial string) *fsm.FSM {
 
 func newCommandFSM(initial string) *fsm.FSM {
 	return fsm.NewFSM(initial, fsm.Events{
+		{Name: "redirect", Src: []string{basePending, "issued", "running"}, Dst: "reporting"},
 		{Name: "yield", Src: []string{"running"}, Dst: dependencyPending},
 		{Name: "yield-applied", Src: []string{dependencyPending}, Dst: "finished"},
 		{Name: "launch-rejected", Src: []string{"issued"}, Dst: "finished"},

@@ -8,12 +8,16 @@ digraph fsm {
     "in-progress" -> "in-review" [ label = "author-succeeded" ];
     "in-progress" -> "done" [ label = "merge-observed" ];
     "in-progress" -> "done" [ label = "parent-completed" ];
+    "in-review" -> "needs-human-review" [ label = "base-sync-held" ];
+    "in-review" -> "to-do" [ label = "base-sync-needed" ];
     "in-review" -> "done" [ label = "merge-observed" ];
     "in-review" -> "needs-human-review" [ label = "test-blocked" ];
     "in-review" -> "to-do" [ label = "test-dependency" ];
     "in-review" -> "to-do" [ label = "test-failed" ];
     "in-review" -> "in-review" [ label = "test-started" ];
     "in-review" -> "mergeable" [ label = "test-succeeded" ];
+    "mergeable" -> "needs-human-review" [ label = "base-sync-held" ];
+    "mergeable" -> "to-do" [ label = "base-sync-needed" ];
     "mergeable" -> "needs-human-review" [ label = "merge-blocked" ];
     "mergeable" -> "to-do" [ label = "merge-dependency" ];
     "mergeable" -> "to-do" [ label = "merge-failed" ];

@@ -191,7 +191,7 @@ func (d *dispatcher) changeTarget(ctx context.Context, id string, cmd *workerCom
 	}
 	// A move to a later hold fences running/issued workers by visit. Uncertain
 	// multi-step reports and merges still require the existing recovery path.
-	if cmd.Phase != "finished" && !((cmd.Phase == "running" || cmd.Phase == "issued") && h.enteredAt.After(cmd.Visit)) {
+	if cmd.Phase != "finished" && !((cmd.Phase == "running" || cmd.Phase == "issued" || cmd.Phase == basePending) && h.enteredAt.After(cmd.Visit)) {
 		return target, blocked("previous command outcome is unresolved")
 	}
 	repo, ok, err := d.repoForTask(ctx, id)
