@@ -745,6 +745,17 @@ failing required check cannot authorize a merge. Changes to the verifier itself
 need independent review. Reading private workflow artifacts requires Actions
 read access for the dispatcher's GitHub credential.
 
+### Keeping a PR current with its base
+
+Before testing, panel review and merge authorization, the dispatcher checks
+whether the PR head contains the current default-branch commit. A stale head
+returns to To Do for the author to merge the base into the existing branch,
+resolve conflicts, run checks and push. Testing and the panel run on the
+updated head. The dispatcher records the repair separately from product
+defects. Two automatic base updates are available in a continuous repair
+chain. Further base drift goes to Needs Human Review. If a signed revision needs a base
+update, the dispatcher holds it for a new operator decision.
+
 ### Request a revision from Needs Human Review
 
 Use a GitHub SSH authentication key registered to the dispatcher's configured

@@ -124,5 +124,5 @@ func (d *projectDispatcher) checkCommandScope(id string, command *workerCommand)
 }
 
 func (d *projectDispatcher) snapshotPrompt(ctx context.Context, id, repo, stage string) (*commandPrompt, error) {
-	return d.flow.snapshotPrompt(ctx, d, id, repo, stage, "", false)
+	return d.flow.snapshotPrompt(ctx, d, id, repo, stage, "", false, nil)
 }

@@ -21,6 +21,7 @@ import (
 const commandMap = "kaneo-commands"
 
 type workerCommand struct {
+	BaseSync            *baseSync          `json:"baseSync,omitempty"`
 	Change              *operatorChange    `json:"change,omitempty"`
 	Verification        *verification      `json:"verification,omitempty"`
 	ResumeDependency    string             `json:"resumeDependency,omitempty"`
@@ -126,7 +127,9 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 	if old != nil && (old.Phase == dependencyPending || old.Phase == "starting" || old.Phase == "reporting") {
 		return nil, blocked("command outcome uncertain; inspect and recover %s", id)
 	}
-	if old != nil && old.Phase != "finished" && old.Column == column && old.Visit.Equal(work.enteredAt) {
+	sameVisit := old != nil && old.Column == column && old.Visit.Equal(work.enteredAt)
+	retryBase := sameVisit && old.Phase == basePending
+	if sameVisit && old.Phase != "finished" && !retryBase {
 		since, delay := old.IssuedAt, d.unclaimed
 		if !old.StartedAt.IsZero() {
 			since, delay = old.StartedAt, d.stale
@@ -136,6 +139,14 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 		}
 	}
 	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Stage: st.name(), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
+	// Re-read the live repo and both revisions even for an interrupted redirect.
+	// Reuse its identity for idempotent notes until the move has actually landed.
+	if retryBase && old.Repo == repo {
+		command.ID = old.ID
+	}
+	if old != nil && old.Project == d.project && old.Repo == repo && old.Column == column && old.Visit.Equal(work.enteredAt) {
+		command.BaseSync = old.BaseSync
+	}
 	if command.Stage == "author" && old != nil && old.Visit.Equal(work.enteredAt) {
 		if old.Phase == "finished" && old.Handoff != nil && old.Outcome == old.Stage+"-dependency" {
 			command.ResumeDependency = old.Handoff.Request.Task
@@ -143,19 +154,42 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 			command.ResumeDependency = old.ResumeDependency
 		}
 	}
-	command.Prompt, err = d.flow.snapshotPrompt(ctx, d, id, repo, command.Stage, command.ResumeDependency, old != nil && old.Change != nil)
+	command.Prompt, err = d.flow.snapshotPrompt(ctx, d, id, repo, command.Stage, command.ResumeDependency, old != nil && old.Change != nil, command.BaseSync)
 	if err != nil {
 		return nil, err
 	}
-	if err = d.bindChange(ctx, command, old, cm, work); err == nil {
-		err = d.bindVerification(ctx, command, old)
-	}
-	if err != nil {
-		var hold evidenceHold
-		if errors.As(err, &hold) {
-			return nil, d.holdVerification(ctx, id, column, work, command.Stage, string(hold))
+	var stale *staleBase
+	if command.Stage == "test" || command.Stage == "merge" {
+		var p promptPayload
+		if err := json.Unmarshal([]byte(command.Prompt.Payload), &p); err != nil {
+			return nil, err
 		}
-		return nil, err
+		err := d.checkBase(ctx, repo, p.PR, p.BaseSHA, p.HeadSHA)
+		if errors.As(err, &stale) {
+			// Reserve the redirect before evidence binding. Workers cannot fetch or
+			// start this command. Reconciliation can retry a refused board write.
+			command.Phase = basePending
+			if old != nil {
+				command.Change = old.Change
+				if old.Stage == "merge" || (old.Stage == "test" && old.Outcome == "test-succeeded") {
+					command.Verification = old.Verification
+				}
+			}
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	if command.Phase != basePending {
+		if err = d.bindChange(ctx, command, old, cm, work); err == nil {
+			err = d.bindVerification(ctx, command, old)
+		}
+		if err != nil {
+			var hold evidenceHold
+			if errors.As(err, &hold) {
+				return nil, d.holdVerification(ctx, id, column, work, command.Stage, string(hold))
+			}
+			return nil, err
+		}
 	}
 	if command.Stage == "merge" {
 		command.ReviewProfile, command.ReviewProfileDigest = d.review.name, d.review.digest
@@ -174,6 +208,9 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 	}
 	if err := d.saveCommandRecord(ctx, cm, id, command); err != nil {
 		return nil, err
+	}
+	if stale != nil {
+		return nil, d.redirectBase(ctx, cm, command, id, stale)
 	}
 	return command, nil
 }
@@ -449,7 +486,12 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 				return err
 			}
 		}
-		return d.authorizeGitHub(ctx, cm, report, command)
+		err := d.authorizeGitHub(ctx, cm, report, command)
+		var stale *staleBase
+		if errors.As(err, &stale) && command.MergePR == 0 {
+			return d.redirectBase(ctx, cm, command, report.Task, stale)
+		}
+		return err
 	}
 	if report.Event == "merge-reverted" {
 		if command.Phase != "running" {
@@ -477,14 +519,14 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 			return blocked("author command requires execution; await a replacement command")
 		}
 	}
-	target, err := fsmEvent(ctx, d.flow.ticketFSM(task.Status), report.Event)
-	if err != nil {
-		return err
-	}
 	starting := report.Event == command.Stage+"-started"
 	action := "report"
 	if starting {
 		if err := d.validatePromptStart(ctx, command, report.PromptDigest); err != nil {
+			var stale *staleBase
+			if errors.As(err, &stale) && command.Phase == "issued" {
+				return d.redirectBase(ctx, cm, command, report.Task, stale)
+			}
 			return err
 		}
 		if c := command.Change; c != nil {
@@ -506,6 +548,10 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 		action = "start"
 	}
 
+	return d.transitionReport(ctx, cm, command, report, action, generation, nil)
+}
+
+func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.ConfigMap, command *workerCommand, report workerReport, action string, generation uint64, repaired *baseSync) error {
 	phase, err := fsmEvent(ctx, newCommandFSM(command.Phase), action)
 	if err != nil {
 		return err
@@ -519,7 +565,7 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 			return blocked("no qualifying commanded merge")
 		}
 	}
-	prepared, err := d.prepareMove(ctx, report.Task, task.Status, report.Event, command.Visit)
+	prepared, err := d.prepareMove(ctx, report.Task, command.Column, report.Event, command.Visit)
 	if err != nil {
 		return err
 	}
@@ -556,14 +602,15 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	if current == nil || current.ID != command.ID || current.Phase != phase {
 		return blocked("command changed during report")
 	}
-	task, err = d.workflowTask(ctx, report.Task)
+	task, err := d.workflowTask(ctx, report.Task)
 	if err != nil {
 		return err
 	}
-	work, err = d.cardHistory(ctx, report.Task)
+	work, err := d.cardHistory(ctx, report.Task)
 	if err != nil {
 		return err
 	}
+	target := prepared.intent.To
 	if task.Status != target {
 		return errCardChanged
 	}
@@ -574,12 +621,19 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 		return blocked("status activity not yet observed; command held")
 	}
 	command.Column, command.Visit = task.Status, work.enteredAt
-	action = "reported"
-	if starting {
+	if action == "start" {
 		action = "started"
 		command.StartedAt = time.Now().UTC()
 	} else {
+		action = "reported"
 		command.Outcome = report.Event
+		switch report.Event {
+		case "base-sync-needed":
+			command.BaseSync = repaired
+		case "author-succeeded", "test-succeeded":
+		default:
+			command.BaseSync = nil
+		}
 		if command.Prompt != nil {
 			command.Prompt.Payload = ""
 		}
@@ -688,6 +742,13 @@ func (d *dispatcher) authorizeGitHub(ctx context.Context, cm *corev1.ConfigMap, 
 		}
 		return d.saveCommandRecord(ctx, cm, revertedPrefix+report.Task, pr.Number, report.Task)
 	}
+	base, err := d.branchSHA(ctx, command.Repo, repository.DefaultBranch)
+	if err != nil {
+		return err
+	}
+	if err := d.checkBase(ctx, command.Repo, pr.Number, base, report.SHA); err != nil {
+		return err
+	}
 	command.MergePR, command.MergeSHA = pr.Number, report.SHA
 	return d.saveCommandRecord(ctx, cm, report.Task, command)
 }
@@ -739,7 +800,7 @@ func (d *dispatcher) saveCommandRecord(ctx context.Context, cm *corev1.ConfigMap
 			}
 		}
 		limit := commandMetadataBudget
-		if command, ok := value.(*workerCommand); ok && command.Phase == "issued" && command.Prompt != nil && command.Prompt.Payload != "" {
+		if command, ok := value.(*workerCommand); ok && (command.Phase == "issued" || command.Phase == basePending) && command.Prompt != nil && command.Prompt.Payload != "" {
 			limit = commandStoreBudget
 		}
 		if size > limit && size >= priorSize {

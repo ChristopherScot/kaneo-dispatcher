@@ -39,7 +39,7 @@ func digest(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatcher, id, repo, stage, resumeDependency string, operatorRework bool) (*commandPrompt, error) {
+func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatcher, id, repo, stage, resumeDependency string, operatorRework bool, sync *baseSync) (*commandPrompt, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	payload := promptPayload{Version: 1, Repo: repo, Stage: stage, Branch: d.branchPrefix + id, Comments: []promptComment{}}
@@ -95,6 +95,7 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 			return nil, blocked("PR branch changed while constructing command")
 		}
 	}
+	template := ""
 	mode := stage
 	switch stage {
 	case "author":
@@ -103,6 +104,8 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		payload.TimeoutSeconds, payload.Result = int((3 * time.Hour).Seconds()), "author-v1"
 		if payload.PR > 0 {
 			switch {
+			case !operatorRework && sync != nil && sync.PR == payload.PR && sync.Head == payload.HeadSHA:
+				mode, template = "resume", "base-sync"
 			case operatorRework:
 				mode = "rework"
 			case payload.Reworks == 0 || resumeDependency != "":
@@ -154,10 +157,16 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 			payload.RequiredBase = payload.BaseSHA
 		}
 	}
+	if stage == "author" && payload.PR > 0 && mode != "blocked" && !operatorRework {
+		payload.RequiredBase = payload.BaseSHA
+	}
 	payload.Mode = mode
 	instructions := "Do not invoke Claude for this command. Report the dispatcher-selected author outcome."
 	if mode != "blocked" {
-		raw, err := promptTemplates.ReadFile("prompts/" + mode + ".md")
+		if template == "" {
+			template = mode
+		}
+		raw, err := promptTemplates.ReadFile("prompts/" + template + ".md")
 		if err != nil {
 			return nil, err
 		}
@@ -198,7 +207,7 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		payload.BlockedReviewInstructions = "For an incomplete review, use VERDICT: BLOCKED as the final line. Name the missing evidence and how to obtain it. Use RISKY for a completed review that needs a human risk decision."
 	}
 	if payload.RequiredBase != "" {
-		instructions += "\nThe prerequisite has merged into this repository. Merge the frozen default-branch commit " + payload.RequiredBase + " into the existing task branch, resolve any conflicts, and run the ticket checks on that result. Preserve the existing PR."
+		instructions += "\nEnsure the existing task branch contains the frozen default-branch commit " + payload.RequiredBase + " before pushing. Merge it if necessary, resolve conflicts, preserve the existing PR and run the ticket checks on the result."
 	}
 	templateHash := digest(instructions + payload.DependencyInstructions + payload.BlockedReviewInstructions)
 	// Only shared and reviewer assignment templates are substituted. The worker
@@ -312,7 +321,7 @@ func (d *dispatcher) validatePromptStart(ctx context.Context, command *workerCom
 	if err != nil {
 		return err
 	}
-	if base != payload.BaseSHA || branch != payload.BranchSHA {
+	if branch != payload.BranchSHA {
 		return blocked("prompt's repository revision changed; await a replacement command")
 	}
 	pr, err := d.taskPullRequest(ctx, command.Repo, payload.Task.ID)
@@ -325,6 +334,14 @@ func (d *dispatcher) validatePromptStart(ctx context.Context, command *workerCom
 		}
 	} else if pr != nil && pr.State == "open" {
 		return blocked("a PR appeared after this prompt was selected")
+	}
+	if payload.Stage == "test" || payload.Stage == "merge" {
+		if err := d.checkBase(ctx, command.Repo, payload.PR, base, branch); err != nil {
+			return err
+		}
+	}
+	if base != payload.BaseSHA {
+		return blocked("prompt's repository revision changed; await a replacement command")
 	}
 	return nil
 }

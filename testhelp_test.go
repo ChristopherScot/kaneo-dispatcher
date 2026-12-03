@@ -233,6 +233,13 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(s.tasks[id])
 
 	case strings.HasPrefix(r.URL.Path, "/api/comment/"):
+		var comment struct{ Content string }
+		if err := json.NewDecoder(r.Body).Decode(&comment); err != nil {
+			http.Error(w, "invalid comment", 400)
+			return
+		}
+		id := strings.TrimPrefix(r.URL.Path, "/api/comment/")
+		s.activity[id] = append(s.activity[id], map[string]string{"type": "comment", "content": comment.Content, "createdAt": time.Now().UTC().Format(time.RFC3339Nano)})
 		s.artifacts = append(s.artifacts, strings.TrimPrefix(r.URL.Path, "/api/comment/"))
 		_, _ = w.Write([]byte(`{}`))
 	default:
@@ -248,10 +255,11 @@ func (s *stubKaneo) calls() int {
 
 // stubGitHub answers PR lookups, keyed by the head query parameter.
 type stubGitHub struct {
-	mu   sync.Mutex
-	prs  map[string][]map[string]any
-	fail int // non-zero: answer everything with this status
-	hits []string
+	behind int
+	mu     sync.Mutex
+	prs    map[string][]map[string]any
+	fail   int // non-zero: answer everything with this status
+	hits   []string
 }
 
 func (s *stubGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -281,7 +289,7 @@ func (s *stubGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		http.NotFound(w, r)
 	case strings.Contains(r.URL.Path, "/compare/"):
-		_ = json.NewEncoder(w).Encode(map[string]int{"ahead_by": 1})
+		_ = json.NewEncoder(w).Encode(map[string]int{"ahead_by": 1, "behind_by": s.behind})
 	case strings.HasPrefix(r.URL.Path, "/repos/") && !strings.HasSuffix(r.URL.Path, "/pulls"):
 		_ = json.NewEncoder(w).Encode(map[string]string{"default_branch": "main", "full_name": strings.TrimPrefix(r.URL.Path, "/repos/")})
 	case strings.HasSuffix(r.URL.Path, "/pulls"):
