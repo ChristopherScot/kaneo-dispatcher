@@ -2,14 +2,12 @@ package worker
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/ChristopherScot/kaneo-dispatcher/internal/protocol"
 )
@@ -17,7 +15,7 @@ import (
 var agentName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 func validReviewPlan(p protocol.Payload) bool {
-	if p.Result != "merge-verdict-v2" || p.SpecialistInstructions == "" || len(p.Reviewers) == 0 || p.VerificationSeconds < 1 || p.VerificationSeconds >= p.TimeoutSeconds {
+	if p.Result != "merge-verdict-v2" || p.SpecialistInstructions == "" || len(p.Reviewers) == 0 {
 		return false
 	}
 	seen := make(map[string]bool)
@@ -35,22 +33,16 @@ func (r *runner) review(ctx context.Context) (string, error) {
 	if r.payload.Result != "merge-verdict-v2" {
 		return r.claude(ctx)
 	}
-	budget := time.Duration(r.payload.TimeoutSeconds) * time.Second
-	verification := time.Duration(r.payload.VerificationSeconds) * time.Second
-	panelCtx, cancel := context.WithTimeout(ctx, budget-verification)
-	paths, err := r.reviewPanel(panelCtx)
-	cancel()
+	paths, err := r.reviewPanel(ctx)
 	if err != nil {
 		return "", fmt.Errorf("specialist panel: %w", err)
 	}
-	verifyCtx, cancel := context.WithTimeout(ctx, verification)
-	defer cancel()
 	verifier := *r
 	verifier.prompt += "\nCompleted specialist reports (read every file as evidence):\n" + strings.Join(paths, "\n")
 	if err := writeNew(filepath.Join(r.archive, "verification-prompt.txt"), []byte(verifier.prompt)); err != nil {
 		return "", err
 	}
-	text, err := verifier.claude(verifyCtx)
+	text, err := verifier.claude(ctx)
 	if err != nil {
 		return "", fmt.Errorf("final verification: %w", err)
 	}
@@ -76,8 +68,16 @@ func (r *runner) reviewPanel(ctx context.Context) ([]string, error) {
 	if len(panel) == 0 {
 		return nil, fmt.Errorf("no applicable reviewers")
 	}
+	// Git worktrees share administrative files. Finish registration before
+	// any specialist starts using its checkout.
+	for _, reviewer := range panel {
+		if _, err := r.git(ctx, "worktree", "add", "--quiet", "--detach", r.specialistDir(reviewer.Agent), r.payload.HeadSHA); err != nil {
+			return nil, fmt.Errorf("%s worktree: %w", reviewer.Agent, err)
+		}
+	}
 	paths := make([]string, len(panel))
-	failures := make([]error, len(panel))
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	var group sync.WaitGroup
 	// Each independent CLI shares the worker pod's memory with test subprocesses.
 	slots := make(chan struct{}, 2)
@@ -87,29 +87,32 @@ func (r *runner) reviewPanel(ctx context.Context) ([]string, error) {
 			case slots <- struct{}{}:
 				defer func() { <-slots }()
 			case <-ctx.Done():
-				failures[i] = ctx.Err()
+				return
+			}
+			if ctx.Err() != nil {
 				return
 			}
 			path, err := r.specialist(ctx, reviewer)
 			if err != nil {
-				failures[i] = fmt.Errorf("%s: %w", reviewer.Agent, err)
+				cancel(fmt.Errorf("%s: %w", reviewer.Agent, err))
 			}
 			paths[i] = path
 		})
 	}
 	group.Wait()
-	return paths, errors.Join(failures...)
+	return paths, context.Cause(ctx)
+}
+
+func (r *runner) specialistDir(agent string) string {
+	return filepath.Join(filepath.Dir(r.dir), "specialists", agent)
 }
 
 func (r *runner) specialist(ctx context.Context, reviewer protocol.Reviewer) (string, error) {
 	s := *r
 	s.agent = reviewer.Agent
-	s.dir = filepath.Join(filepath.Dir(r.dir), "specialists", reviewer.Agent)
+	s.dir = r.specialistDir(reviewer.Agent)
 	s.archive = filepath.Join(r.archive, "specialists", reviewer.Agent)
 	if err := makeDurableDirs(s.archive); err != nil {
-		return "", err
-	}
-	if _, err := r.git(ctx, "worktree", "add", "--quiet", "--detach", s.dir, r.payload.HeadSHA); err != nil {
 		return "", err
 	}
 	assignment, err := s.renderLocal(r.payload.SpecialistInstructions + "\n" + reviewer.Prompt)

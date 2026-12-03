@@ -19,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 const testSecret = "testsecret"
@@ -366,6 +368,7 @@ func newFixture(t *testing.T) *fixture {
 	shared := &dispatcher{
 		reviewProfiles: profiles,
 		stateMaps:      workflowStore(t),
+		jobs:           fake.NewSimpleClientset().BatchV1().Jobs("claude-pods"),
 		owner:          "TestOwner",
 		branchPrefix:   "fix/",
 		projects:       []projectConfig{{ID: "proj", Flow: "default"}},

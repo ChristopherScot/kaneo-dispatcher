@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChristopherScot/kaneo-dispatcher/internal/protocol"
 )
@@ -14,7 +15,7 @@ import (
 // The fake CLI makes conflicting edits to the same tracked file. A verifier
 // must see the pinned original and both reports, or never run on a partial panel.
 func TestIsolatedMergeReview(t *testing.T) {
-	for _, scenario := range []string{"complete", "incomplete", "changed revision", "verification timeout"} {
+	for _, scenario := range []string{"complete", "incomplete", "changed revision"} {
 		t.Run(scenario, func(t *testing.T) {
 			r, _ := claudeFixture(t, `
 input=$(cat)
@@ -32,7 +33,11 @@ if [ -n "$agent" ]; then
  if [ "$SCENARIO" = "changed revision" ] && [ "$agent" = first ]; then
  git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -qam changed
  fi
+ if [ "$SCENARIO" = incomplete ] && [ "$agent" = first ]; then
+  touch "$COMMAND/sibling-started"; exec sleep 30
+ fi
  if [ "$SCENARIO" = incomplete ] && [ "$agent" = second ]; then
+  while [ ! -f "$COMMAND/sibling-started" ]; do sleep 0.05; done
  printf '%s' '{"type":"result","is_error":false,"result":"Missing reference.\nREVIEW: BLOCKED"}'
  else
  printf '{"type":"result","is_error":false,"result":"%s checked.\\nREVIEW: COMPLETE"}' "$agent"
@@ -45,7 +50,8 @@ else
  echo "$input" | grep -Fq "$file"
  grep -Fq "$agent checked." "$file"
  done
- if [ "$SCENARIO" = "verification timeout" ]; then exec sleep 120; fi
+ # This verifier outlives the timing fields in an old dispatcher snapshot.
+ sleep 2
  printf '%s' '{"type":"result","is_error":false,"result":"Evidence checked.\nVERDICT: MERGE"}'
 fi`)
 			root := t.TempDir()
@@ -68,15 +74,14 @@ fi`)
 			git("add", "source.go")
 			git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "seed")
 			head := git("rev-parse", "HEAD")
-			r.payload = protocol.Payload{Result: "merge-verdict-v2", HeadSHA: head, BaseSHA: head, TimeoutSeconds: 90, VerificationSeconds: 30, Reviewers: []protocol.Reviewer{{Agent: "first"}, {Agent: "second", GoOnly: true}}}
-			if scenario == "verification timeout" {
-				r.payload.VerificationSeconds = 1
-			}
+			r.payload = protocol.Payload{Result: "merge-verdict-v2", HeadSHA: head, BaseSHA: head, TimeoutSeconds: 2, VerificationSeconds: 1, Reviewers: []protocol.Reviewer{{Agent: "first"}, {Agent: "second", GoOnly: true}}}
 			t.Setenv("SCENARIO", scenario)
 			t.Setenv("COMMAND", root)
 			t.Setenv("ARCHIVE", r.archive)
 			t.Setenv("REVIEW_HEAD", head)
-			result, err := r.review(t.Context())
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			result, err := r.review(ctx)
 			switch scenario {
 			case "complete":
 				if err != nil || !strings.HasSuffix(result, "VERDICT: MERGE") {
@@ -95,10 +100,6 @@ fi`)
 				}
 				if _, err := os.Stat(filepath.Join(root, "verified")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("changed revision reached verifier")
-				}
-			case "verification timeout":
-				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "final verification") {
-					t.Fatalf("expected verification deadline: %v", err)
 				}
 			}
 		})

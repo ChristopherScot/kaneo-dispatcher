@@ -176,27 +176,30 @@ func (r *runner) mergePR(ctx context.Context, pr int, sha, method, name string) 
 type workflowRun struct{ Status, Conclusion string }
 
 func workflowResult(runs []workflowRun) string {
-	if len(runs) == 0 {
-		return "unknown"
-	}
-	success, pending, failed := false, false, false
+	// A full page may hide more runs. Visible active work still establishes
+	// liveness, but terminal outcomes require complete evidence.
+	unknown := len(runs) >= 100
+	success, failed := false, false
 	for _, run := range runs {
-		if run.Status != "completed" {
-			pending = true
-			continue
-		}
-		switch run.Conclusion {
-		case "success":
-			success = true
-		case "skipped", "neutral":
-		case "failure", "timed_out":
-			failed = true
+		switch run.Status {
+		case "requested", "queued", "pending", "waiting", "in_progress":
+			return "pending"
+		case "completed":
+			switch run.Conclusion {
+			case "success":
+				success = true
+			case "skipped", "neutral":
+			case "failure", "timed_out":
+				failed = true
+			default:
+				unknown = true
+			}
 		default:
-			return "unknown"
+			unknown = true
 		}
 	}
-	if pending {
-		return "pending"
+	if unknown {
+		return "unknown"
 	}
 	if failed {
 		return "failure"
@@ -208,29 +211,30 @@ func workflowResult(runs []workflowRun) string {
 }
 
 func (r *runner) verifyMerge(ctx context.Context, receipt mergeReceipt, method string) error {
-	waitCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
-	defer cancel()
-	for attempt := 0; attempt < 40; attempt++ {
+	// GitHub may take time to register a run. Once visible, queued or running
+	// CI can take as long as necessary; the operator can still cancel the worker.
+	lastEvidence := time.Now()
+	for {
 		var runs []workflowRun
-		if err := r.gh(waitCtx, &runs, "run", "list", "--repo", r.cfg.Repo, "--branch", r.payload.Base, "--commit", receipt.MergeSHA, "--limit", "100", "--json", "status,conclusion"); err != nil {
+		if err := r.gh(ctx, &runs, "run", "list", "--repo", r.cfg.Repo, "--branch", r.payload.Base, "--commit", receipt.MergeSHA, "--limit", "100", "--json", "status,conclusion"); err != nil {
 			return err
 		}
-		// A full page may hide unfinished or failing runs; never guess green.
-		state := "unknown"
-		if len(runs) < 100 {
-			state = workflowResult(runs)
-		}
+		state := workflowResult(runs)
 		switch state {
 		case "success":
 			return r.outcome(ctx, "succeeded")
 		case "failure":
 			return r.revertMerge(ctx, receipt, method)
 		}
-		if err := waitStage(waitCtx, 30*time.Second); err != nil {
+		if state == "pending" {
+			lastEvidence = time.Now()
+		} else if time.Since(lastEvidence) >= 20*time.Minute {
+			return fmt.Errorf("exact merge-commit CI not confirmed; command held")
+		}
+		if err := waitStage(ctx, 30*time.Second); err != nil {
 			return err
 		}
 	}
-	return fmt.Errorf("exact merge-commit CI not confirmed; command held")
 }
 
 func waitStage(ctx context.Context, duration time.Duration) error {
