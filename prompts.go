@@ -95,12 +95,12 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 			return nil, blocked("PR branch changed while constructing command")
 		}
 	}
+	// Older v1 workers require positive timing fields during rolling upgrades.
+	// Current workers run under their caller’s cancellation context.
 	template := ""
 	mode := stage
 	switch stage {
 	case "author":
-		// Leave room for checkpointing/reporting before the default four-hour
-		// stale-command recovery window, including resumed author work.
 		payload.TimeoutSeconds, payload.Result = int((3 * time.Hour).Seconds()), "author-v1"
 		if payload.PR > 0 {
 			switch {

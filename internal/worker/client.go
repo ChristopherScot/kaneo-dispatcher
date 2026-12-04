@@ -87,7 +87,7 @@ func (r *runner) fetch(ctx context.Context) error {
 	if err = json.Unmarshal([]byte(command.Prompt.Payload), &p); err != nil {
 		return err
 	}
-	if p.Version != protocol.Version || p.Task.ID != r.cfg.Task || p.Repo != r.cfg.Repo || p.Stage != r.cfg.Stage || p.Mode != command.Prompt.Template || p.TimeoutSeconds < 1 || p.TimeoutSeconds > 14400 || p.Branch == "" || p.Base == "" || p.BaseSHA == "" || p.Instructions == "" || p.Comments == nil {
+	if p.Version != protocol.Version || p.Task.ID != r.cfg.Task || p.Repo != r.cfg.Repo || p.Stage != r.cfg.Stage || p.Mode != command.Prompt.Template || p.Branch == "" || p.Base == "" || p.BaseSHA == "" || p.Instructions == "" || p.Comments == nil {
 		return fmt.Errorf("invalid execution contract")
 	}
 	valid := false

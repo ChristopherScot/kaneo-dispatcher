@@ -26,8 +26,8 @@ func TestContainerStdoutForwardsOnlyWhenDistinct(t *testing.T) {
 	}
 	defer reader.Close()
 	defer writer.Close()
-	// A pipe has no path, so expose the same open file through /proc.
-	shared := fmt.Sprintf("/proc/self/fd/%d", writer.Fd())
+	// A pipe has no path, so expose the same open file through its descriptor path.
+	shared := fmt.Sprintf("/dev/fd/%d", writer.Fd())
 	if container := containerStdout(writer, shared); container != nil {
 		container.Close()
 		t.Fatal("forwarded to the worker's own stdout")

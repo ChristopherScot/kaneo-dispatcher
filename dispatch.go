@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	typedbatchv1 "k8s.io/client-go/kubernetes/typed/batch/v1"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
@@ -98,8 +99,9 @@ type dispatcher struct {
 	apiKey         string // Kaneo: reads a card's labels, and the board
 	secret         []byte // the HMAC key Kaneo signs deliveries with
 	ghToken        string
-	stale          time.Duration                  // grace period after a worker starts
-	unclaimed      time.Duration                  // retry delay when no worker has started
+	stale          time.Duration // grace period after a worker starts
+	unclaimed      time.Duration // retry delay when no worker has started
+	jobs           typedbatchv1.JobInterface
 	stateMaps      typedcorev1.ConfigMapInterface // the runtime ConfigMaps: workflows, commands, promotion
 	kaneoLimit     kaneoCooldown
 	sweepMu        sync.Mutex // prevent overlapping asynchronous sweeps
@@ -186,6 +188,7 @@ func fromEnv() (*dispatcher, error) {
 		unclaimed:    unclaimed,
 		exec:         pods.exec,
 		stateMaps:    pods.maps,
+		jobs:         pods.jobs,
 		wake:         pods.wake,
 		usage:        pods.usage,
 		minRemaining: minRemaining,

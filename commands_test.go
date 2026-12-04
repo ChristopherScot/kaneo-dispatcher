@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -115,6 +116,35 @@ func TestCommandLifecycleAndStaleReports(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+func TestStaleWorkerJobReservesCommand(t *testing.T) {
+	f := newFixture(t)
+	f.stale("to-do")
+	old := commandFor(t, f, "to-do")
+	old.ID = "OLD"
+	old.Phase = "running"
+	old.StartedAt = time.Now().Add(-24 * time.Hour)
+	f.saveRecord("t1", old)
+	job, err := f.d.jobs.Create(t.Context(), &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "kaneo-author-old"}}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, err := f.d.taskWork(t.Context(), "t1", routes[authorColumn])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.d.issueCommand(t.Context(), "t1", old.Repo, "to-do", routes[authorColumn], work)
+	if !errors.Is(err, errWorkStarted) {
+		t.Fatalf("replaced active Job: %v", err)
+	}
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+	if _, err := f.d.jobs.UpdateStatus(t.Context(), job, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if next := commandFor(t, f, "to-do"); next.ID == old.ID {
+		t.Fatal("failed Job still owns command")
 	}
 }
 

@@ -255,8 +255,9 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"VERDICT: MERGE"}'
 sleep 30
 `)
-	r.payload.TimeoutSeconds = 1
-	out, err := r.claude(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	out, err := r.claude(ctx)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("claude() = %q, %v; want context.DeadlineExceeded", out, err)
 	}
@@ -268,7 +269,7 @@ sleep 30
 // Claude's whole stream is bounded, not only each line: a run that keeps
 // printing is stopped and fails even if it would end with a success result.
 // The sleep makes a bound that reports without stopping Claude hit the
-// fixture's deadline instead.
+// assertion fail on the eventual success result instead.
 func TestClaudeStreamBeyondLimitFails(t *testing.T) {
 	r, _ := claudeFixture(t, successfulProbe+fmt.Sprintf(`
 head -c %d /dev/zero | tr '\0' x
@@ -319,45 +320,24 @@ func clipAll(lines []string) []string {
 	return out
 }
 
-func TestClaudeOneBudgetAcrossProbeAndAccounts(t *testing.T) {
-	r, _ := claudeFixture(t, "exit 99") // This test must not start a subprocess.
-	r.payload.TimeoutSeconds = 1
+// Old dispatcher snapshots carry a timeout. Crossing it must not interrupt work.
+func TestClaudeOutlivesLegacyTimeout(t *testing.T) {
+	r, _ := claudeFixture(t, "exit 99")
 	synctest.Test(t, func(t *testing.T) {
-		started := time.Now()
-		var attempts []string
-		_, err := r.claudeWithAttempt(t.Context(), func(ctx context.Context, _ claudeAccount, _, name, _ string, _ func(string) string) (claudeResult, error) {
-			attempts = append(attempts, name)
-			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(started.Add(time.Second)) {
-				t.Fatalf("%s deadline=%v, present=%t; want the original budget", name, deadline, ok)
+		got, err := r.claudeWithAttempt(t.Context(), func(ctx context.Context, _ claudeAccount, _, name, _ string, _ func(string) string) (claudeResult, error) {
+			if name == "probe" {
+				return claudeResult{}, nil
 			}
-			switch name {
-			case "probe":
-				time.Sleep(300 * time.Millisecond)
-				return claudeResult{}, nil
-			case "work":
-				time.Sleep(300 * time.Millisecond)
-				quota := true
-				return claudeResult{IsError: &quota, APIError: "usage_limit_reached"}, errors.New("quota")
-			case "personal":
-				select {
-				case <-ctx.Done():
-					return claudeResult{}, ctx.Err()
-				case <-time.After(700 * time.Millisecond):
-					return claudeResult{}, nil
-				}
-			default:
-				t.Fatalf("unexpected attempt %q", name)
-				return claudeResult{}, nil
+			select {
+			case <-ctx.Done():
+				return claudeResult{}, ctx.Err()
+			case <-time.After(5 * time.Hour):
+				result := "finished"
+				return claudeResult{Result: &result}, nil
 			}
 		})
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("claude error=%v, want deadline", err)
-		}
-		if elapsed := time.Since(started); elapsed != time.Second {
-			t.Fatalf("overall budget took %v, want 1s of virtual time", elapsed)
-		}
-		if !slices.Equal(attempts, []string{"probe", "work", "personal"}) {
-			t.Fatalf("attempts=%v, want probe, work, personal", attempts)
+		if err != nil || got != "finished" {
+			t.Fatalf("long-running command: %q, %v", got, err)
 		}
 	})
 }

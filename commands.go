@@ -138,6 +138,15 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 			return nil, errWorkStarted
 		}
 	}
+	if old != nil && (old.Phase == "issued" || old.Phase == "running") {
+		active, err := d.commandJobActive(ctx, old)
+		if err != nil {
+			return nil, err
+		}
+		if active {
+			return nil, errWorkStarted
+		}
+	}
 	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Stage: st.name(), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
 	// Re-read the live repo and both revisions even for an interrupted redirect.
 	// Reuse its identity for idempotent notes until the move has actually landed.

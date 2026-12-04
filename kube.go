@@ -6,14 +6,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	typedappsv1 "k8s.io/client-go/kubernetes/typed/apps/v1"
+	typedbatchv1 "k8s.io/client-go/kubernetes/typed/batch/v1"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
@@ -82,7 +86,7 @@ func newPodClient(ns string) (podClient, error) {
 	wake := func(ctx context.Context) error {
 		return wakeSet(ctx, cs.AppsV1().StatefulSets(ns), int32(wakeReplicas()))
 	}
-	return podClient{exec: exec, wake: wake, usage: usage, maps: cs.CoreV1().ConfigMaps(ns)}, nil
+	return podClient{exec: exec, wake: wake, usage: usage, jobs: cs.BatchV1().Jobs(ns), maps: cs.CoreV1().ConfigMaps(ns)}, nil
 }
 
 // podClient is everything the dispatcher reaches in the cluster: the
@@ -92,6 +96,26 @@ type podClient struct {
 	wake  waker
 	usage usageReader
 	maps  typedcorev1.ConfigMapInterface
+	jobs  typedbatchv1.JobInterface
+}
+
+// The optional Job launcher names Jobs after the issued stage and command.
+// Its worker holds a private lock, invisible from the session pod.
+func (d *dispatcher) commandJobActive(ctx context.Context, command *workerCommand) (bool, error) {
+	name := "kaneo-" + command.Stage + "-" + strings.ToLower(command.ID)
+	job, err := d.jobs.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check worker Job %s: %w", name, err)
+	}
+	for _, c := range job.Status.Conditions {
+		if (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed) && c.Status == corev1.ConditionTrue {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 const (

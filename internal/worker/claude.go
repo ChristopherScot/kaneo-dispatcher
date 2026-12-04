@@ -91,26 +91,19 @@ func (r *runner) claudeAccounts() ([]claudeAccount, error) {
 	return []claudeAccount{{name: "login"}}, nil
 }
 
-// claude runs the frozen prompt through the real Claude subprocess.
+// Only confirmed account quota permits replaying the frozen prompt.
 func (r *runner) claude(ctx context.Context) (string, error) {
 	return r.claudeWithAttempt(ctx, r.claudeAttempt)
 }
 
-// A claudeAttempter runs one Claude invocation of input under ctx's deadline.
+// A claudeAttempter runs one Claude invocation of input with the caller's cancellation context.
 // attempt names the archive files and log lines ("probe" or the account
 // name). The result is returned even alongside an error so the caller can
 // judge quota() and unavailableModel(); once ctx is done the error wraps
 // ctx.Err(). redact strips credentials from any text the attempt records.
 type claudeAttempter func(ctx context.Context, account claudeAccount, model, attempt, input string, redact func(string) string) (claudeResult, error)
 
-// claudeWithAttempt owns one budget covering the probe and every account
-// attempt. Every retry receives the same immutable prompt; only confirmed
-// account quota permits a replay. Orchestration is separate from subprocess
-// execution so budget tests can advance a fake clock without depending on
-// shell startup or archive fsync latency.
 func (r *runner) claudeWithAttempt(ctx context.Context, run claudeAttempter) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(r.payload.TimeoutSeconds)*time.Second)
-	defer cancel()
 	accounts, err := r.claudeAccounts()
 	if err != nil {
 		return "", err
