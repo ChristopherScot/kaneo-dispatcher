@@ -347,13 +347,13 @@ func TestClaudeRejectsUnconfirmedQuotaAndErrorResults(t *testing.T) {
 		name, reply string
 		exit        int
 	}{
-		{"capacity", `{"type":"result","is_error":true,"api_error_status":429,"result":"capacity"}`, 0},
+		{"capacity", `{"type":"result","is_error":true,"api_error":"unexpected oauth-token-personal","api_error_status":429,"result":"capacity"}`, 0},
 		{"error_verdict", `{"type":"result","is_error":true,"result":"VERDICT: MERGE"}`, 0},
 		{"incomplete", `{"type":"result","result":"missing error marker"}`, 0},
 		{"abnormal_exit", `{"type":"result","is_error":false,"result":"VERDICT: MERGE"}`, 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, _ := claudeFixture(t, `input=$(cat)
+			r, logs := claudeFixture(t, `input=$(cat)
 if [ "$input" = 'Reply with exactly: OK' ]; then
  printf '%s' '{"type":"result","is_error":false,"result":"OK"}'; exit
 fi
@@ -361,6 +361,9 @@ printf '%s' '`+tc.reply+`'
 `+fmt.Sprintf("exit %d\n", tc.exit))
 			if _, err := r.claude(t.Context()); err == nil {
 				t.Fatal("error result accepted")
+			}
+			if strings.Contains(logs.String(), "oauth-token") {
+				t.Fatal("failure log exposed a mounted credential")
 			}
 			if _, err := os.Stat(filepath.Join(r.archive, "claude-personal.request.json")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("unexpected account retry", err)

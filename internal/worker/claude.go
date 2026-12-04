@@ -124,7 +124,7 @@ func (r *runner) claudeWithAttempt(ctx context.Context, run claudeAttempter) (st
 	// command-level failure, if the attempt turns out to be the last, is a
 	// separate event that Run logs.
 	attemptFailed := func(attempt string, account claudeAccount, model string, result claudeResult, err error) {
-		r.log.Warn("Claude attempt failed", "attempt", attempt, "account", account.name, "model", model, "api_error", result.APIError, "api_error_status", result.APIStatus, "error", redact(err.Error()))
+		r.log.Warn("Claude attempt failed", "attempt", attempt, "account", account.name, "model", model, "api_error", redact(result.APIError), "api_error_status", result.APIStatus, "error", redact(err.Error()))
 	}
 	probeCtx, probeCancel := context.WithTimeout(ctx, 120*time.Second)
 	probe, err := run(probeCtx, accounts[0], model, "probe", "Reply with exactly: OK", redact)
