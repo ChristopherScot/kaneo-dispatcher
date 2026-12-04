@@ -20,6 +20,7 @@ func TestLaunchRequiresWorkerAcceptance(t *testing.T) {
 		{"missing stage", "", 1},
 		{"early exit", "exit 0", 1},
 		{"lock contention", `printf 'busy\n' > "$NIGHTLY_LAUNCH_ACK.tmp"; mv "$NIGHTLY_LAUNCH_ACK.tmp" "$NIGHTLY_LAUNCH_ACK"`, 75},
+		{"session backend named", `[ "$KANEO_WORKER_BACKEND" = session ] || exit 0; printf 'accepted\n' > "$NIGHTLY_LAUNCH_ACK.tmp"; mv "$NIGHTLY_LAUNCH_ACK.tmp" "$NIGHTLY_LAUNCH_ACK"`, 0},
 		{"accepted and finished", `printf 'accepted\n' > "$NIGHTLY_LAUNCH_ACK.tmp"; mv "$NIGHTLY_LAUNCH_ACK.tmp" "$NIGHTLY_LAUNCH_ACK"`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

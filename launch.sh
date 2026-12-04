@@ -7,7 +7,9 @@ command -v setsid >/dev/null
 command -v nohup >/dev/null
 dir=$(mktemp -d /tmp/kaneo-launch.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
-NIGHTLY_LAUNCH_ACK="$dir/ack" setsid --wait nohup "$0" "$1" "$2" "${3:-}" >/dev/null 2>&1 </dev/null &
+# This launcher is the session-pod backend; a Job launcher must set
+# KANEO_WORKER_BACKEND=job itself.
+KANEO_WORKER_BACKEND=session NIGHTLY_LAUNCH_ACK="$dir/ack" setsid --wait nohup "$0" "$1" "$2" "${3:-}" >/dev/null 2>&1 </dev/null &
 pid=$!
 check_ack() {
   [ -f "$dir/ack" ] || return 0

@@ -58,6 +58,7 @@ func (r *runner) report(ctx context.Context, report protocol.Report) error {
 	if ack.Version != protocol.Version || !ack.Accepted || ack.Task != report.Task || ack.Command != report.Command || ack.Event != report.Event {
 		return fmt.Errorf("dispatcher acknowledgment mismatch")
 	}
+	r.log.Info("reported", "event", report.Event, "message", r.redact(report.Message), "url", report.URL)
 	return nil
 }
 func (r *runner) fetch(ctx context.Context) error {

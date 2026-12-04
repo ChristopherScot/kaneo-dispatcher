@@ -16,9 +16,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Each tool gets its own process group. Cancellation and normal exit both
-// clean up descendants before releasing the worker's pod lock.
+// process runs a tool to completion and returns its bounded stdout.
 func process(ctx context.Context, lock *os.File, dir, input string, env []string, name string, args ...string) (string, error) {
+	var stdout limitedBuffer
+	err := supervise(ctx, lock, dir, input, env, &stdout, name, args...)
+	return stdout.String(), err
+}
+
+// supervise runs a tool in its own process group and delivers stdout to out
+// as it arrives, in pipe-sized chunks that can split a line or a secret. A
+// write error from out stops the tool. Writes to out happen on a background
+// goroutine, and supervise returns only after the last of them returns, so
+// the caller may read whatever out collected without further
+// synchronization; a sink whose Write never returns holds supervise with it.
+// Cancellation and normal exit both clean up descendants before releasing
+// the worker's pod lock.
+func supervise(ctx context.Context, lock *os.File, dir, input string, env []string, out io.Writer, name string, args ...string) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, name, args...)
@@ -30,16 +43,16 @@ func process(ctx context.Context, lock *os.File, dir, input string, env []string
 		cmd.ExtraFiles = []*os.File{lock}
 	}
 	cmd.WaitDelay = 2 * time.Second
-	stdout, stderr := limitedBuffer{cancel: cancel}, limitedBuffer{cancel: cancel}
+	var stderr limitedBuffer
 	outReader, outWriter, err := os.Pipe()
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer outReader.Close()
 	defer outWriter.Close()
 	errReader, errWriter, err := os.Pipe()
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer errReader.Close()
 	defer errWriter.Close()
@@ -54,11 +67,20 @@ func process(ctx context.Context, lock *os.File, dir, input string, env []string
 		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return "", err
+		return err
 	}
 	copied := make(chan error, 2)
-	go func() { _, err := io.Copy(&stdout, outReader); copied <- err }()
-	go func() { _, err := io.Copy(&stderr, errReader); copied <- err }()
+	drain := func(dst io.Writer, src *os.File) {
+		_, err := io.Copy(dst, src)
+		if err != nil {
+			// A sink that refuses more output ends the tool rather than
+			// leaving it blocked on a full pipe until its deadline.
+			cancel()
+		}
+		copied <- err
+	}
+	go drain(out, outReader)
+	go drain(&stderr, errReader)
 	waitErr := cmd.Wait()
 	cleanupErr := unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
 	if errors.Is(cleanupErr, unix.ESRCH) {
@@ -80,38 +102,100 @@ func process(ctx context.Context, lock *os.File, dir, input string, env []string
 			copyErr = errors.Join(copyErr, exec.ErrWaitDelay, <-copied)
 		}
 	}
-	if stdout.exceeded || stderr.exceeded {
-		return stdout.String(), errors.Join(errOutputLimit, cleanupErr)
+	if errors.Is(copyErr, errOutputLimit) {
+		return errors.Join(copyErr, cleanupErr)
 	}
 	if ctx.Err() != nil {
-		return stdout.String(), ctx.Err()
+		return ctx.Err()
 	}
 	if err := errors.Join(cleanupErr, closeErr, copyErr); err != nil {
-		return stdout.String(), fmt.Errorf("clean up %s: %w", name, err)
+		return fmt.Errorf("clean up %s: %w", name, err)
 	}
 	if waitErr != nil {
-		return stdout.String(), fmt.Errorf("%s: %w: %s", name, waitErr, tail(stderr.String(), 4000))
+		return fmt.Errorf("%s: %w: %s", name, waitErr, tail(stderr.String(), 4000))
 	}
-	return stdout.String(), nil
+	return nil
 }
 
-var errOutputLimit = errors.New("tool output exceeds 8 MiB")
+const maxOutput = 8 << 20
 
-type limitedBuffer struct {
-	buffer   bytes.Buffer
-	cancel   context.CancelFunc
-	exceeded bool
-}
+// The bounds that stop a tool, maxOutput and maxStream, wrap errOutputLimit;
+// a long line is truncated instead. errors.Is on it identifies an
+// overflow, which supervise reports instead of the cancellation it causes.
+var errOutputLimit = errors.New("tool output limit exceeded")
+
+// limitedBuffer refuses output beyond maxOutput; supervise then stops the
+// tool.
+type limitedBuffer struct{ buffer bytes.Buffer }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.buffer.Len()+len(p) > 8<<20 {
-		b.exceeded = true
-		b.cancel()
-		return 0, errOutputLimit
+	if b.buffer.Len()+len(p) > maxOutput {
+		return 0, fmt.Errorf("%w: more than %d MiB", errOutputLimit, maxOutput>>20)
 	}
 	return b.buffer.Write(p)
 }
 func (b *limitedBuffer) String() string { return b.buffer.String() }
+
+// lineWriter delivers each newline-terminated line to emit, empty or not,
+// without its newline, so a secret split across pipe reads is redacted
+// whole. A line beyond maxLine is cut there, with the rest of it dropped and
+// truncated reported. The whole stream is bounded too: a Write that would take
+// it past maxStream bytes is refused whole with an error wrapping
+// errOutputLimit, which stops the tool. Flush delivers an unterminated final
+// line; a tool that ends without a newline still yields its last line.
+type lineWriter struct {
+	emit     func(line string, truncated bool)
+	pending  []byte
+	dropping bool
+	total    int
+}
+
+const maxLine = 1 << 20
+
+// maxStream is larger than maxOutput, which bounds one buffered document (a
+// tool's stdout or stderr), because a stream carries every event, tool
+// results included.
+const maxStream = 64 << 20
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.total += len(p)
+	if w.total > maxStream {
+		return 0, fmt.Errorf("%w: more than %d MiB", errOutputLimit, maxStream>>20)
+	}
+	rest := p
+	for {
+		end := bytes.IndexByte(rest, '\n')
+		if end < 0 {
+			w.take(rest)
+			return len(p), nil
+		}
+		w.take(rest[:end])
+		w.deliver()
+		rest = rest[end+1:]
+	}
+}
+
+// take appends chunk to the pending line, keeping it within maxLine.
+func (w *lineWriter) take(chunk []byte) {
+	if w.dropping {
+		return
+	}
+	if room := maxLine - len(w.pending); len(chunk) > room {
+		chunk, w.dropping = chunk[:room], true
+	}
+	w.pending = append(w.pending, chunk...)
+}
+
+func (w *lineWriter) Flush() {
+	if len(w.pending) > 0 || w.dropping {
+		w.deliver()
+	}
+}
+
+func (w *lineWriter) deliver() {
+	w.emit(string(w.pending), w.dropping)
+	w.pending, w.dropping = w.pending[:0], false
+}
 
 func tail(s string, n int) string {
 	if len(s) > n {

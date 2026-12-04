@@ -3,18 +3,38 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-func claudeFixture(t *testing.T, script string) (*runner, *bytes.Buffer) {
+// logBuffer is read by tests while Claude's output goroutine is still
+// writing to it.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func claudeFixture(t *testing.T, script string) (*runner, *logBuffer) {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte("#!/bin/sh\nset -eu\n"+script), 0700); err != nil {
@@ -34,8 +54,9 @@ func claudeFixture(t *testing.T, script string) (*runner, *bytes.Buffer) {
 	if err := os.Mkdir(archive, 0700); err != nil {
 		t.Fatal(err)
 	}
-	var logs bytes.Buffer
-	r := &runner{cfg: Config{ClaudeTokenDir: tokens, Model: "preferred", Fallback: "fallback"}, dir: dir, archive: archive, prompt: "Frozen {{literal}} $INPUT\nSecond line\n", log: log.New(&logs, "", 0)}
+	var logs logBuffer
+	cfg := Config{Task: "t1", Stage: "author", Command: "command1", Backend: "job", ClaudeTokenDir: tokens, Model: "preferred", Fallback: "fallback"}
+	r := &runner{cfg: cfg, dir: dir, archive: archive, prompt: "Frozen {{literal}} $INPUT\nSecond line\n", log: newLogger(&logs, cfg)}
 	r.payload.TimeoutSeconds = 5
 	return r, &logs
 }
@@ -98,8 +119,205 @@ printf '%s' '{"type":"result","is_error":false,"result":"finished oauth-token-pe
 			if strings.Contains(logs.String(), "oauth-token") {
 				t.Fatal("credential in logs")
 			}
+			failed := "work"
+			if phase == "probe" {
+				failed = "probe"
+			}
+			for _, want := range []map[string]any{
+				{"msg": "Claude attempt failed", "level": "WARN", "attempt": failed, "account": "work", "model": "preferred", "api_error": "usage_limit_reached"},
+				{"msg": "Claude attempt started", "attempt": "personal", "account": "personal", "model": "preferred"},
+			} {
+				if logs.find(t, want) == nil {
+					t.Errorf("log lacks %v:\n%s", want, logs.String())
+				}
+			}
 		})
 	}
+}
+
+// entries decodes the JSON log lines written so far. Tests assert on fields,
+// not on the handler's byte layout.
+func (b *logBuffer) entries(t *testing.T) []map[string]any {
+	t.Helper()
+	var entries []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(b.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+// find returns the first entry carrying every field in want.
+func (b *logBuffer) find(t *testing.T, want map[string]any) map[string]any {
+	t.Helper()
+	for _, entry := range b.entries(t) {
+		matched := true
+		for key, value := range want {
+			if entry[key] != value {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return entry
+		}
+	}
+	return nil
+}
+
+// Every line carries the run's identity, and Claude's events reach the log
+// while Claude is still running. The fake cannot finish until the test has
+// seen its tool result in the log, so a worker that only logged the final
+// result would hang here until the deadline. The token straddles two pipe
+// reads and must still be redacted whole.
+func TestClaudeStreamsRedactedEventsBeforeExit(t *testing.T) {
+	r, logs := claudeFixture(t, successfulProbe+`
+printf '%s' '{"type":"assistant","message":{"content":[{"type":"text","text":"Pushing with oauth-'
+sleep 0.2
+printf '%s\n' 'token-personal"},{"type":"tool_use","name":"Bash","input":{"command":"git push"}}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":"pushed","is_error":false}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","content":[{"type":"image","source":"data"}],"is_error":false}]}}'
+printf '%s\n' '{"type":"assistant","message":{"content":{"shape":"unknown"}}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"private"}]}}'
+while [ ! -f go ]; do sleep 0.05; done
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done oauth-token-personal","num_turns":2,"duration_ms":5,"total_cost_usd":0.01}'
+`)
+	done := make(chan struct{})
+	var out string
+	var runErr error
+	go func() {
+		defer close(done)
+		out, runErr = r.claude(t.Context())
+	}()
+	// A failed assertion below must not leave Claude writing into the
+	// temporary directory while it is removed; the cancelled context ends it.
+	t.Cleanup(func() { <-done })
+	deadline := time.Now().Add(4 * time.Second)
+	for logs.find(t, map[string]any{"msg": "Claude tool result"}) == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("Claude events were not streamed before exit:\n%s", logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	early := logs.String()
+	if err := os.WriteFile(filepath.Join(r.dir, "go"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if runErr != nil || out != "done [redacted]" {
+		t.Fatalf("claude() = %q, %v; want %q, nil", out, runErr, "done [redacted]")
+	}
+	if strings.Contains(early, "oauth-token") {
+		t.Fatalf("split credential leaked:\n%s", early)
+	}
+	identity := map[string]any{"task": "t1", "stage": "author", "command": "command1", "backend": "job", "attempt": "work", "account": "work", "model": "preferred"}
+	for _, want := range []map[string]any{
+		{"msg": "Claude attempt started", "attempt": "work"},
+		{"msg": "Claude text", "text": "Pushing with [redacted]"},
+		{"msg": "Claude tool call", "tool": "Bash", "input": `{"command":"git push"}`},
+		{"msg": "Claude tool result", "is_error": false, "preview": "pushed"},
+		{"msg": "Claude tool result", "is_error": false, "preview": `[{"type":"image","source":"data"}]`},
+		{"msg": "Claude output", "text": `{"type":"assistant","message":{"content":{"shape":"unknown"}}}`},
+		{"msg": "Claude content", "block_type": "thinking"},
+		{"msg": "Claude result", "subtype": "success", "is_error": false, "turns": 2.0, "cost_usd": 0.01},
+	} {
+		entry := logs.find(t, want)
+		if entry == nil {
+			t.Errorf("log lacks %v:\n%s", want, logs.String())
+			continue
+		}
+		for key, value := range identity {
+			if entry[key] != value {
+				t.Errorf("%v: %s = %v, want %v", want["msg"], key, entry[key], value)
+			}
+		}
+		if _, ok := entry["host"]; !ok {
+			t.Errorf("%v lacks host", want["msg"])
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(r.archive, "claude-work.result.json"))
+	if err != nil || !strings.Contains(string(raw), `done [redacted]`) || strings.Contains(string(raw), "tool_use") {
+		t.Fatalf("archive should hold only the redacted final result: %s, %v", raw, err)
+	}
+}
+
+// A complete result event followed by a hang is a cancelled run, not a
+// success, and the events before the cancellation are already in the log.
+func TestClaudeCancellationKeepsStreamedEventsAndFails(t *testing.T) {
+	r, logs := claudeFixture(t, successfulProbe+`
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"VERDICT: MERGE"}'
+sleep 30
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	out, err := r.claude(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("claude() = %q, %v; want context.DeadlineExceeded", out, err)
+	}
+	if logs.find(t, map[string]any{"msg": "Claude text", "attempt": "work", "text": "working"}) == nil {
+		t.Fatalf("streamed text missing from log:\n%s", logs.String())
+	}
+}
+
+// Claude's whole stream is bounded, not only each line: a run that keeps
+// printing is stopped and fails even if it would end with a success result.
+// The sleep makes a bound that reports without stopping Claude hit the
+// assertion fail on the eventual success result instead.
+func TestClaudeStreamBeyondLimitFails(t *testing.T) {
+	r, _ := claudeFixture(t, successfulProbe+fmt.Sprintf(`
+head -c %d /dev/zero | tr '\0' x
+sleep 30
+printf '\n%%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"VERDICT: MERGE"}'
+`, maxStream+1))
+	out, err := r.claude(t.Context())
+	// The attempt error carries redacted text, not the wrapped sentinel.
+	want := fmt.Sprintf("%v: more than %d MiB", errOutputLimit, maxStream>>20)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("claude() = %q, %v; want error containing %q", out, err, want)
+	}
+}
+
+func TestLineWriterSplitsAndBoundsLines(t *testing.T) {
+	var got []string
+	var truncated []bool
+	w := &lineWriter{emit: func(line string, cut bool) { got = append(got, line); truncated = append(truncated, cut) }}
+	for _, chunk := range []string{"first ", "line\nsecond\n\nthird", " part", "\n", strings.Repeat("x", maxLine+10), "tail\n", strings.Repeat("y", maxLine), "\nlast"} {
+		if _, err := w.Write([]byte(chunk)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Flush()
+	want := []string{"first line", "second", "", "third part", strings.Repeat("x", maxLine), strings.Repeat("y", maxLine), "last"}
+	if !slices.Equal(got, want) {
+		t.Errorf("lines = %q, want %q", clipAll(got), clipAll(want))
+	}
+	if wantCut := []bool{false, false, false, false, true, false, false}; !slices.Equal(truncated, wantCut) {
+		t.Errorf("truncated = %v, want %v", truncated, wantCut)
+	}
+}
+
+func TestClipBacksUpToRuneBoundary(t *testing.T) {
+	if got, want := clip("héllo", 2), "h [+5 bytes]"; got != want {
+		t.Errorf("clip = %q, want %q", got, want)
+	}
+	if got := clip("héllo", 6); got != "héllo" {
+		t.Errorf("clip left a short string alone = %q", got)
+	}
+}
+
+func clipAll(lines []string) []string {
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		out[i] = clip(line, 20)
+	}
+	return out
 }
 
 // Old dispatcher snapshots carry a timeout. Crossing it must not interrupt work.
@@ -129,13 +347,13 @@ func TestClaudeRejectsUnconfirmedQuotaAndErrorResults(t *testing.T) {
 		name, reply string
 		exit        int
 	}{
-		{"capacity", `{"type":"result","is_error":true,"api_error_status":429,"result":"capacity"}`, 0},
+		{"capacity", `{"type":"result","is_error":true,"api_error":"unexpected oauth-token-personal","api_error_status":429,"result":"capacity"}`, 0},
 		{"error_verdict", `{"type":"result","is_error":true,"result":"VERDICT: MERGE"}`, 0},
 		{"incomplete", `{"type":"result","result":"missing error marker"}`, 0},
 		{"abnormal_exit", `{"type":"result","is_error":false,"result":"VERDICT: MERGE"}`, 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, _ := claudeFixture(t, `input=$(cat)
+			r, logs := claudeFixture(t, `input=$(cat)
 if [ "$input" = 'Reply with exactly: OK' ]; then
  printf '%s' '{"type":"result","is_error":false,"result":"OK"}'; exit
 fi
@@ -143,6 +361,9 @@ printf '%s' '`+tc.reply+`'
 `+fmt.Sprintf("exit %d\n", tc.exit))
 			if _, err := r.claude(t.Context()); err == nil {
 				t.Fatal("error result accepted")
+			}
+			if strings.Contains(logs.String(), "oauth-token") {
+				t.Fatal("failure log exposed a mounted credential")
 			}
 			if _, err := os.Stat(filepath.Join(r.archive, "claude-personal.request.json")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("unexpected account retry", err)

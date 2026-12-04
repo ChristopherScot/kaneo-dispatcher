@@ -2,8 +2,8 @@ package worker
 
 import (
 	"encoding/json"
-	"io"
-	"log"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +16,44 @@ import (
 
 	"github.com/ChristopherScot/kaneo-dispatcher/internal/protocol"
 )
+
+// A worker whose stdout already is the container's stdout must not forward
+// to it a second time; a detached worker must.
+func TestContainerStdoutForwardsOnlyWhenDistinct(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	// A pipe has no path, so expose the same open file through its descriptor path.
+	shared := fmt.Sprintf("/dev/fd/%d", writer.Fd())
+	if container := containerStdout(writer, shared); container != nil {
+		container.Close()
+		t.Fatal("forwarded to the worker's own stdout")
+	}
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	container := containerStdout(null, shared)
+	if container == nil {
+		t.Fatal("detached worker lost the container's stdout")
+	}
+	defer container.Close()
+	if _, err := container.WriteString("forwarded\n"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 32)
+	n, err := reader.Read(buf)
+	if err != nil || string(buf[:n]) != "forwarded\n" {
+		t.Fatalf("container read %q, %v", buf[:n], err)
+	}
+	if containerStdout(null, filepath.Join(t.TempDir(), "missing")) != nil {
+		t.Fatal("missing container stdout was forwarded")
+	}
+}
 
 func TestDirtyCheckoutPreservedAndReportedBlocked(t *testing.T) {
 	for _, scenario := range []string{"note-accepted", "note-refused"} {
@@ -72,7 +110,7 @@ func TestDirtyCheckoutPreservedAndReportedBlocked(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(protocol.Ack{Version: protocol.Version, Accepted: true, Task: report.Task, Command: report.Command, Event: report.Event})
 			}))
 			defer srv.Close()
-			r := runner{cfg: Config{Stage: "author", Task: "t1", Repo: p.Repo, Command: "cmd1", Owner: "owner", DispatcherURL: srv.URL}, http: srv.Client(), key: "key", dir: dir, archive: filepath.Join(root, "commands", "cmd1"), log: log.New(io.Discard, "", 0)}
+			r := runner{cfg: Config{Stage: "author", Task: "t1", Repo: p.Repo, Command: "cmd1", Owner: "owner", DispatcherURL: srv.URL}, http: srv.Client(), key: "key", dir: dir, archive: filepath.Join(root, "commands", "cmd1"), log: slog.New(slog.DiscardHandler)}
 			err = r.execute(t.Context())
 			if err == nil || !strings.Contains(err.Error(), "local edits preserved") {
 				t.Fatalf("lost checkout failure: %v", err)
