@@ -20,6 +20,10 @@ metadata:
   name: kaneo-dispatcher
   namespace: claude-pods
 rules:
+  # Recovery reads the previous command's exact Job before replacing it.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get"]
   # Runtime state is not an Argo-managed manifest. Create cannot be name-scoped
   # by Kubernetes RBAC; subsequent reads and updates are limited to these runtime maps.
   - apiGroups: [""]

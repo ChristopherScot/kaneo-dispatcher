@@ -93,17 +93,12 @@ func (r *runner) claudeAccounts() ([]claudeAccount, error) {
 	return []claudeAccount{{name: "login"}}, nil
 }
 
-// The budget covers the probe and all account attempts. Every retry receives
-// the same immutable prompt; only confirmed account quota permits a replay.
+// Only confirmed account quota permits replaying the frozen prompt.
 func (r *runner) claude(ctx context.Context) (string, error) {
 	return r.claudeWithAttempt(ctx, r.claudeAttempt)
 }
 
-// Separate orchestration from subprocess execution so budget tests can advance
-// a fake clock without depending on shell startup or archive fsync latency.
 func (r *runner) claudeWithAttempt(ctx context.Context, attempt func(context.Context, claudeAccount, string, string, string, func(string) string) (claudeResult, error)) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(r.payload.TimeoutSeconds)*time.Second)
-	defer cancel()
 	accounts, err := r.claudeAccounts()
 	if err != nil {
 		return "", err

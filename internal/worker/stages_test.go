@@ -94,14 +94,11 @@ func TestFailedTestProcessCannotPublishPass(t *testing.T) {
 		{"failed-exit", `printf PASS > "$STAGE_ARCHIVE/verdict.txt"
 printf '%s' '{"type":"result","is_error":false,"result":"incomplete"}'
 exit 2`, "exit status 2"},
-		{"timeout-after-verdict", `printf PASS > "$STAGE_ARCHIVE/verdict.txt"
-sleep 30`, "context deadline exceeded"},
 		{"invalid-verdict", `printf MAYBE > "$STAGE_ARCHIVE/verdict.txt"
 printf '%s' '{"type":"result","is_error":false,"result":"finished"}'`, "invalid test verdict"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, reports := stageFixture(t, "test", tc.script, nil)
-			r.payload.TimeoutSeconds = 1
 			stageTool(t, r, "git", `if [ "$1" = rev-parse ]; then printf head; fi`)
 			stageTool(t, r, "gh", `case "$*" in
  'pr view '*) printf '%s' '{"labels":[{"name":"tested-fail"},{"name":"bug"}]}' ;;
@@ -138,7 +135,7 @@ esac`)
 }
 
 func TestCancelledTestReportsBlocked(t *testing.T) {
-	r, reports := stageFixture(t, "test", `touch scratch; sleep 5`, nil)
+	r, reports := stageFixture(t, "test", `printf PASS > "$STAGE_ARCHIVE/verdict.txt"; touch scratch; sleep 5`, nil)
 	stageTool(t, r, "git", `if [ "$1" = rev-parse ]; then printf head; fi`)
 	stageTool(t, r, "gh", `printf '{}'`)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -168,6 +165,25 @@ func TestCancelledTestReportsBlocked(t *testing.T) {
 	log := string(raw)
 	if !strings.Contains(log, "state=error") || strings.Contains(log, "state=success") {
 		t.Fatalf("tools after cancellation = %s, want state=error without state=success", log)
+	}
+}
+
+func TestActiveMergeCIRequiresPositiveEvidence(t *testing.T) {
+	runs := []workflowRun{{Status: "completed", Conclusion: "cancelled"}, {Status: "in_progress"}}
+	if got := workflowResult(runs); got != "pending" {
+		t.Fatalf("active sibling: %s", got)
+	}
+	page := make([]workflowRun, 100)
+	page[99] = workflowRun{Status: "queued"}
+	if got := workflowResult(page); got != "pending" {
+		t.Fatalf("active job on full page: %s", got)
+	}
+	page[99] = workflowRun{Status: "completed", Conclusion: "success"}
+	if got := workflowResult(page); got != "unknown" {
+		t.Fatalf("incomplete evidence: %s", got)
+	}
+	if got := workflowResult([]workflowRun{{}}); got != "unknown" {
+		t.Fatalf("missing run status: %s", got)
 	}
 }
 

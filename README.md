@@ -62,10 +62,11 @@ after the command's stage, repository, dependencies and column visit are checked
 - A definite busy acknowledgment sends `launch-rejected` through the command
   FSM (`issued → finished`) and releases the reservation. Missing acknowledgments
   retain it, including if the card is moved meanwhile, until the retry timeout.
-- A running command gets `RECONCILE_STALE` (4h) before replacement is eligible.
-- Author execution (including resume and rework) has a three-hour budget,
-  leaving time for checkpointing and reporting before that recovery window.
-  Tests have a 45-minute budget. Merge reviews have 60 minutes for specialists and 30 minutes for verification.
+- After `RECONCILE_STALE` (4h), the dispatcher can recover a stranded command
+  once the pod lock is free. A worker holding the lock can keep running.
+- Authoring, testing, specialist reviews and final verification run until they
+  finish or the worker is cancelled. A confirmed pending post-merge CI run can
+  also finish in its own time.
 - Moving a card invalidates the old command's visit, even when it returns to the
   same column. A replacement command invalidates the previous command ID.
 - Transitional claims and uncertain GitHub merges require explicit recovery;
@@ -172,9 +173,7 @@ Merge reviews use a private clone under `.nightly/merge-checkouts/<command>/`.
 Each required specialist runs in its own detached Git worktree at the frozen
 PR head. The worker archives its findings separately. A verifier checks every
 completed report from the private clone and issues the final verdict.
-Specialists share a 60-minute elapsed-time budget, with up to two running
-concurrently. Verification has a separate 30-minute budget. Both include
-model probes and account fallback. An incomplete or timed-out phase posts a
+Up to two specialists run concurrently. An incomplete review posts its
 reason to the card and holds the merge. A later merge command reclaims any
 interrupted review checkout under the same lock used for test cleanup.
 Deploy the worker supporting `merge-verdict-v2` before the dispatcher starts
@@ -321,7 +320,7 @@ The command receipt in `kaneo-commands` survives dispatcher restarts. A `yieldin
 ## Dispatcher-owned prompts
 
 The dispatcher embeds the Markdown files in `prompts/` and freezes one selected
-template, ticket description/comments, repository revisions, execution timeout
+template, ticket description/comments, repository revisions
 and result contract when issuing a command. Author commands explicitly select
 fresh work, rework, resume or human review. An existing PR still requires
 author execution before a completion report. GitHub lookup
@@ -332,7 +331,8 @@ that names its task and command ID. Fetching is read-only and never rebuilds the
 snapshot from current templates or Kaneo. The payload is a JSON **string** whose
 exact UTF-8 bytes are hashed with SHA-256; neither side reserializes it to verify
 the digest. Template content has a separate digest. Protocol marker 3 prevents
-new commands from reaching workers that still choose local templates.
+new commands from reaching workers that still choose local templates. The dispatcher
+continues to emit the legacy v1 timing fields for older workers during rollout.
 
 The worker verifies identity, version, digest and result format, then renders
 `{{workspace}}`, `{{verdict_file}}` and the optional `{{dependency_file}}`. Ticket/comment text is appended as data;
@@ -447,15 +447,14 @@ worker is not another service and does not own a second board FSM.
 
 The worker holds the existing pod lock and passes its descriptor to supervised
 tools, so a worker crash cannot mark a surviving tool idle. Normal completion
-and cancellation clean up each tool's process group. One Claude deadline covers
-model probing and account fallback; each attempt receives the same frozen
-prompt. Output and credential-redacted attempt records are bounded and archived.
+and cancellation clean up each tool's process group. The model availability probe is bounded. Each account
+attempt uses the worker cancellation context and receives the same frozen prompt. Output and credential-redacted attempt records are bounded and archived.
 A nonzero exit or error result cannot produce a passing test/review verdict.
 Test verdict files live in the command archive, outside the repository.
 Worker Claude invocations set `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so a
 tool timeout stops the command instead of moving it into the background.
 Headless Claude otherwise waits for background jobs after its final answer,
-which can exhaust the worker deadline after a verdict has already been written.
+which can keep the worker occupied after a verdict has already been written.
 Testers must settle their processes before writing a verdict and must fail
 unmet ticket requirements even when a defect predates the PR. Execution and
 verdict errors appear in both the GitHub report and the dispatcher note.
