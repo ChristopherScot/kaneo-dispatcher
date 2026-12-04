@@ -152,7 +152,7 @@ type projectBacklog struct {
 }
 
 // idleBacklogs checks that nothing is working - no stage holds an open
-// command, no configured board has a card in an active column - and returns
+// command, no configured board has queued or active worker tickets - and returns
 // every board's Backlog column with the command store it read. It returns an
 // errHeld error naming the first thing found working.
 func (d *dispatcher) idleBacklogs(ctx context.Context) ([]projectBacklog, *corev1.ConfigMap, error) {
@@ -186,7 +186,7 @@ func (d *dispatcher) idleBacklogs(ctx context.Context) ([]projectBacklog, *corev
 }
 
 // idleBacklog reads one board and returns its Backlog column, or an
-// errHeld error naming the first card in an active column.
+// errHeld error naming a card that keeps the board busy.
 func (d *projectDispatcher) idleBacklog(ctx context.Context) ([]card, error) {
 	var b board
 	if err := d.kaneo(ctx, "/task/tasks/"+url.PathEscape(d.project), &b); err != nil {
@@ -195,13 +195,28 @@ func (d *projectDispatcher) idleBacklog(ctx context.Context) ([]card, error) {
 	if err := d.flow.validateBoard(b); err != nil {
 		return nil, err
 	}
-	var backlog []card
+	var backlog, inProgress []card
 	for _, col := range b.Data.Columns {
-		if _, active := d.flow.sweep(col.Slug); active && len(col.Tasks) > 0 {
-			return nil, hold("pipeline busy: %s is in %s", col.Tasks[0].name(), col.Slug)
-		}
-		if col.Slug == backlogColumn {
+		switch col.Slug {
+		case backlogColumn:
 			backlog = col.Tasks
+		case strandedColumn:
+			inProgress = col.Tasks
+		default:
+			if _, active := d.flow.sweep(col.Slug); active && len(col.Tasks) > 0 {
+				return nil, hold("pipeline busy: %s is in %s", col.Tasks[0].name(), col.Slug)
+			}
+		}
+	}
+	// Parents stay In Progress to coordinate children. Check their identity
+	// only after ruling out work visible from the other columns alone.
+	for _, c := range inProgress {
+		_, isParent, err := d.parentChildren(ctx, c.ID)
+		if err != nil {
+			return nil, fmt.Errorf("check workflow parent %s: %w", c.name(), err)
+		}
+		if !isParent {
+			return nil, hold("pipeline busy: %s is in %s", c.name(), strandedColumn)
 		}
 	}
 	return backlog, nil
