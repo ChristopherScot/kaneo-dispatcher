@@ -241,9 +241,10 @@ could move:
 
 1. No stage holds an unacknowledged, transitional or unverified-merge command.
    An unreadable command record is an error, not a hold.
-2. To Do, In Progress, In Review and Mergeable are empty on every configured
-   board, since the boards share the session pods. Needs Human Review and Done
-   do not count: nothing is running there.
+2. To Do, In Review and Mergeable are empty on every configured board.
+   In Progress may contain workflow parents, which coordinate children without
+   running a worker stage. Any other In Progress card holds promotion. Cards
+   in Needs Human Review and Done do not count toward worker activity.
 3. No promotion has been claimed today.
 4. A backlog card qualifies: its Kaneo history shows it never moved past To Do,
    no earlier move of it out of Backlog is unresolved, it passes the launch gate

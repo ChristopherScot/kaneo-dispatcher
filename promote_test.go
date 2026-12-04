@@ -92,6 +92,36 @@ func TestPromoteHoldsWhileAnyActiveColumnHasWork(t *testing.T) {
 	}
 }
 
+func TestPromoteWithWorkflowParentsInProgress(t *testing.T) {
+	for _, tc := range []struct {
+		childColumn string
+		wantNext    string
+	}{
+		{childColumn: "needs-human-review", wantNext: authorColumn},
+		{childColumn: authorColumn, wantNext: backlogColumn},
+		{childColumn: strandedColumn, wantNext: backlogColumn},
+	} {
+		t.Run(tc.childColumn, func(t *testing.T) {
+			f := promotable(t)
+			now := time.Now()
+			f.enqueue("outer", strandedColumn, "low", now)
+			f.enqueue("parent", strandedColumn, "low", now)
+			f.enqueue("child", tc.childColumn, "low", now)
+			f.enqueue("next", backlogColumn, "low", now)
+			f.kaneo.relations = []taskRelation{
+				{Type: "subtask", Source: "outer", Target: "parent"},
+				{Type: "subtask", Source: "parent", Target: "child"},
+			}
+
+			f.promote(false)
+			f.wantColumns(map[string]string{
+				"outer": strandedColumn, "parent": strandedColumn,
+				"child": tc.childColumn, "next": tc.wantNext,
+			})
+		})
+	}
+}
+
 func TestPromoteIgnoresParkedAndFinishedCards(t *testing.T) {
 	f := promotable(t)
 	f.enqueue("parked", "needs-human-review", "urgent", time.Now())
