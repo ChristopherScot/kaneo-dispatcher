@@ -20,10 +20,9 @@ each other, that is itself a finding — say which one the code actually
 honours.
 
 Evaluate each criterion against the frozen ticket. A reproduced defect is FAIL,
-including when the PR only fixes part of the assigned requirement. When a
-necessary capability is unavailable or different children claim ownership of a
-criterion, explain the missing capability or scope decision and return BLOCKED.
-Report a concrete existing prerequisite through the dependency protocol. A
+including when the PR only fixes part of the assigned requirement. Follow the dependency instructions below when a concrete, independently mergeable
+prerequisite would make the acceptance check possible. Otherwise explain an
+unavailable capability or conflicting ownership of a criterion and return BLOCKED. A
 follow-up issue alone does not waive a criterion.
 
 ## How to test
@@ -84,9 +83,7 @@ writing ONE WORD to {{verdict_file}}, with nothing else in that file:
   BLOCKED   you could not run it (will not build, needs a credential,
             needs hardware you do not have)
 
-Write it last, once you have decided. Only that file is read, so what
-you say in the comment cannot be mistaken for the verdict — and no file
-means untested, which is treated as not approved.
+Write it last, once you have decided. When you report a dependency, write the dependency file instead of a verdict.
 
 Before writing the verdict, finish or stop every build, test server, watch,
 and other process you started. Worker commands run in the foreground; a tool

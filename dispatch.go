@@ -205,6 +205,10 @@ func envOr(key, def string) string {
 
 // card is a task as both the webhook and the board describe it.
 type card struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Status      string `json:"status"`
+	Project     string `json:"projectId"`
 	// ID is the raw task id. It is what a stage is handed, so it is what
 	// names the branch (fix/<ID>) and what the sweep looks up on GitHub:
 	// PR #98 is on fix/d3kgbstyuu5mmygqtorppai2, not fix/CLA-13.
@@ -435,13 +439,24 @@ func (d *dispatcher) ownedRepository(ctx context.Context, repo string) (reposito
 // ok is false when the card does not carry exactly one repo: label. An
 // error is a lookup that failed, which is a different thing.
 func (d *dispatcher) repoForTask(ctx context.Context, id string) (repo string, ok bool, err error) {
+	repos, err := d.taskRepositories(ctx, id)
+	if err != nil || len(repos) != 1 {
+		return "", false, err
+	}
+	return repos[0], true, nil
+}
+
+func (d *dispatcher) taskRepositories(ctx context.Context, id string) ([]string, error) {
 	// /api/label/task/{id}, not /api/task/{id}: the task endpoint does not
 	// return labels at all.
 	var labels []struct {
 		Name string `json:"name"`
 	}
 	if err := d.kaneo(ctx, "/label/task/"+url.PathEscape(id), &labels); err != nil {
-		return "", false, err
+		return nil, err
+	}
+	if labels == nil {
+		return nil, fmt.Errorf("invalid labels for %s", id)
 	}
 	var repos []string
 	for _, l := range labels {
@@ -452,10 +467,7 @@ func (d *dispatcher) repoForTask(ctx context.Context, id string) (repo string, o
 			repos = append(repos, r)
 		}
 	}
-	if len(repos) != 1 {
-		return "", false, nil
-	}
-	return repos[0], true, nil
+	return repos, nil
 }
 
 // kaneo GETs a path under /api and decodes the JSON it returns.

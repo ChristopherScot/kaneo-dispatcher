@@ -10,7 +10,7 @@ import (
 )
 
 func TestWorkerDiscoveredDependency(t *testing.T) {
-	for _, scenario := range []string{"sibling", "cycle", "parent", "external", "existing-edge"} {
+	for _, scenario := range []string{"sibling", "cycle", "parent", "external", "existing-edge", "proposal-reuse", "proposal-lost-create"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			f := workflowFixture(t)
@@ -36,8 +36,8 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			payload := `{"task":{"id":"a","projectId":"proj"},"stage":"test","repo":"TestOwner/testrepo","dependencyInstructions":"enabled"}`
-			command := workerCommand{Project: "proj", Flow: "default", FlowVersion: 1, Repo: "TestOwner/testrepo", ID: "run-a", Stage: "test", Phase: "running", Column: "in-review", Visit: work.enteredAt, Prompt: &commandPrompt{Payload: payload, Digest: digest(payload)}}
+			payload := `{"task":{"id":"a","projectId":"proj"},"stage":"test","repo":"TestOwner/testrepo","dependencyInstructions":"enabled","allowPrerequisiteProposal":true}`
+			command := workerCommand{Project: "proj", Flow: "default", FlowVersion: currentFlowVersion, Repo: "TestOwner/testrepo", ID: "run-a", Stage: "test", Phase: "running", Column: "in-review", Visit: work.enteredAt, Prompt: &commandPrompt{Payload: payload, Digest: digest(payload)}}
 			if err := f.d.saveCommandRecord(ctx, cm, "a", &command); err != nil {
 				t.Fatal(err)
 			}
@@ -49,6 +49,17 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 				target = "external"
 			}
 			report := workerReport{Task: "a", Command: "run-a", Event: "test-dependency", Dependency: &protocol.Dependency{Task: target, Reason: "integration needs the prerequisite"}}
+			if strings.HasPrefix(scenario, "proposal-") {
+				report.Dependency = &protocol.Dependency{Task: proposalTask, Reason: "Verify retained logs\nRun a disposable Job and query for its first line after deletion."}
+				if scenario == "proposal-reuse" {
+					target = "external"
+					f.kaneo.secondPageTask = target
+					f.kaneo.tasks[target]["title"] = " VERIFY  retained logs "
+				} else {
+					target = "new-task"
+					f.kaneo.loseCreateReply = true
+				}
+			}
 			if scenario == "existing-edge" {
 				f.kaneo.relations = append(f.kaneo.relations, taskRelation{target, "a", "blocks"})
 			}
@@ -68,6 +79,12 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 				t.Fatal("moved while tester still owns lock")
 			}
 			f.pods.busy = false
+			if scenario == "proposal-lost-create" {
+				var failed sweep
+				if err := f.d.recoverDependencies(ctx, &failed); err != nil || len(failed.errors) != 1 || f.kaneo.createAttempts != 1 {
+					t.Fatalf("uncertain create: %v %+v", err, failed)
+				}
+			}
 			recover()
 			if err := f.d.acceptReport(ctx, report); err != nil {
 				t.Fatalf("lost receipt replay: %v", err)
@@ -87,7 +104,27 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 			if f.kaneo.tasks["a"]["status"] != "to-do" || !slices.Contains(f.kaneo.relations, edge) {
 				t.Fatalf("handoff not applied: %v %v", f.kaneo.tasks["a"], f.kaneo.relations)
 			}
-			if scenario == "external" {
+			if strings.HasPrefix(scenario, "proposal-") {
+				if f.kaneo.tasks[target]["status"] != "to-do" || !slices.Contains(f.kaneo.labels[target], "repo:testrepo") || f.kaneo.tasks["b"]["status"] != "backlog" {
+					t.Fatalf("prerequisite was not queued correctly: %v", f.kaneo.tasks)
+				}
+				var queue []queuedCard
+				var out sweep
+				if err := f.d.collect(ctx, true, &out, &queue); err != nil || len(queue) != 1 || queue[0].card.ID != target {
+					t.Fatalf("expected only prerequisite in queue: %+v %+v %v", queue, out, err)
+				}
+				wantCreates := 0
+				if scenario == "proposal-lost-create" {
+					wantCreates = 1
+				}
+				if f.kaneo.createAttempts != wantCreates {
+					t.Fatalf("create attempts %d, want %d", f.kaneo.createAttempts, wantCreates)
+				}
+			}
+			if scenario == "external" && f.kaneo.tasks[target]["status"] != "to-do" {
+				t.Fatal("known standalone prerequisite stranded in backlog")
+			}
+			if scenario == "external" || strings.HasPrefix(scenario, "proposal-") {
 				f.kaneo.relations = slices.DeleteFunc(f.kaneo.relations, func(rel taskRelation) bool { return rel == edge })
 			} else {
 				step()

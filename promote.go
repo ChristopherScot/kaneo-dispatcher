@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"time"
 
@@ -188,11 +187,8 @@ func (d *dispatcher) idleBacklogs(ctx context.Context) ([]projectBacklog, *corev
 // idleBacklog reads one board and returns its Backlog column, or an
 // errHeld error naming a card that keeps the board busy.
 func (d *projectDispatcher) idleBacklog(ctx context.Context) ([]card, error) {
-	var b board
-	if err := d.kaneo(ctx, "/task/tasks/"+url.PathEscape(d.project), &b); err != nil {
-		return nil, err
-	}
-	if err := d.flow.validateBoard(b); err != nil {
+	b, err := d.projectBoard(ctx)
+	if err != nil {
 		return nil, err
 	}
 	var backlog, inProgress []card

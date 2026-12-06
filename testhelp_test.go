@@ -119,19 +119,22 @@ func (r *recorder) launches() []execCall {
 // stubKaneo answers the three API calls the dispatcher makes. Empty
 // answers are encoded as [] rather than null, as the real API does.
 type stubKaneo struct {
-	mu          sync.Mutex
-	labels      map[string][]string // task id -> label names
-	labelErr    int                 // non-zero: answer every label lookup with this status
-	relations   []taskRelation
-	activity    map[string][]map[string]string
-	boards      map[string]any // optional per-project responses
-	boardErrors map[string]int
-	artifacts   []string
-	board       any // what /task/tasks/{project} returns
-	hits        int
-	tasks       map[string]map[string]any
-	puts        int
-	putStatus   int
+	mu              sync.Mutex
+	labels          map[string][]string // task id -> label names
+	labelErr        int                 // non-zero: answer every label lookup with this status
+	relations       []taskRelation
+	activity        map[string][]map[string]string
+	boards          map[string]any // optional per-project responses
+	boardErrors     map[string]int
+	artifacts       []string
+	board           any // what /task/tasks/{project} returns
+	hits            int
+	tasks           map[string]map[string]any
+	puts            int
+	secondPageTask  string
+	createAttempts  int
+	loseCreateReply bool
+	putStatus       int
 }
 
 func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -140,6 +143,28 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.hits++
 	w.Header().Set("Content-Type", "application/json")
 	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/api/task/proj":
+		s.createAttempts++
+		var task map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&task); err != nil {
+			http.Error(w, "invalid task", 400)
+			return
+		}
+		task["id"], task["projectId"] = "new-task", "proj"
+		s.tasks["new-task"] = task
+		if s.loseCreateReply {
+			http.Error(w, "lost create response", 502)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(task)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/label":
+		var label struct{ TaskID, WorkspaceID, Name string }
+		if err := json.NewDecoder(r.Body).Decode(&label); err != nil || label.WorkspaceID != "workspace" || s.tasks[label.TaskID] == nil {
+			http.Error(w, "invalid label", 400)
+			return
+		}
+		s.labels[label.TaskID] = append(s.labels[label.TaskID], label.Name)
+		_ = json.NewEncoder(w).Encode(label)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/task-relation":
 		var rel taskRelation
 		if err := json.NewDecoder(r.Body).Decode(&rel); err != nil {
@@ -203,17 +228,27 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(s.board)
 			break
 		}
+		page, totalPages := 1, 1
+		if s.secondPageTask != "" {
+			totalPages = 2
+			if r.URL.Query().Get("page") == "2" {
+				page = 2
+			}
+		}
 		columns := []map[string]any{}
 		for _, status := range []string{"backlog", "to-do", "in-progress", "in-review", "mergeable", "needs-human-review", "done"} {
 			tasks := []map[string]any{}
 			for _, task := range s.tasks {
+				if s.secondPageTask != "" && (task["id"] == s.secondPageTask) != (page == 2) {
+					continue
+				}
 				if task["status"] == status && task["projectId"] == strings.TrimPrefix(r.URL.Path, "/api/task/tasks/") {
 					tasks = append(tasks, task)
 				}
 			}
 			columns = append(columns, map[string]any{"slug": status, "tasks": tasks})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"columns": columns}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": project, "workspaceId": "workspace", "columns": columns}, "pagination": map[string]int{"page": page, "totalPages": totalPages, "total": len(s.tasks)}})
 	case strings.HasPrefix(r.URL.Path, "/api/task/"):
 		id := strings.TrimPrefix(r.URL.Path, "/api/task/")
 		if r.Method == http.MethodPut {
@@ -383,7 +418,7 @@ func newFixture(t *testing.T) *fixture {
 		wake:           f.pods.wake,
 		client:         &http.Client{Timeout: 5 * time.Second},
 	}
-	f.d = &projectDispatcher{dispatcher: shared, project: "proj", flow: dispatchFlow{name: "default", version: 1}, review: profiles[generalReviewProfile]}
+	f.d = &projectDispatcher{dispatcher: shared, project: "proj", flow: dispatchFlow{name: "default", version: currentFlowVersion}, review: profiles[generalReviewProfile]}
 	return f
 }
 

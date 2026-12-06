@@ -176,6 +176,14 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		}
 		instructions = string(raw)
 		payload.DependencyInstructions = string(dependency)
+		if flow.version >= 2 && !operatorRework && (stage == "test" || stage == "author" && template != "base-sync") {
+			proposal, err := promptTemplates.ReadFile("prompts/prerequisite.md")
+			if err != nil {
+				return nil, err
+			}
+			payload.AllowProposal = true
+			payload.DependencyInstructions += "\n" + string(proposal)
+		}
 		parent, err := d.workflowMembership(ctx, id)
 		if err != nil {
 			return nil, err

@@ -55,7 +55,7 @@ func parseProjects(list, legacy string) ([]projectConfig, error) {
 		if p.Flow == "" {
 			p.Flow = "default"
 		}
-		if _, err := resolveFlow(p.Flow, 1); err != nil {
+		if _, err := resolveFlow(p.Flow, currentFlowVersion); err != nil {
 			return nil, err
 		}
 	}
@@ -72,7 +72,7 @@ type projectDispatcher struct {
 }
 
 func (d *dispatcher) projectScope(p projectConfig) (*projectDispatcher, error) {
-	flow, err := resolveFlow(p.Flow, 1)
+	flow, err := resolveFlow(p.Flow, currentFlowVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +117,7 @@ func (d *projectDispatcher) checkCommandScope(id string, command *workerCommand)
 	if err != nil {
 		return err
 	}
-	if scope.project != d.project || scope.flow.name != d.flow.name || scope.flow.version != d.flow.version {
+	if scope.project != d.project || scope.flow.name != d.flow.name || scope.flow.version > d.flow.version {
 		return blocked("command project or flow changed for %s", id)
 	}
 	return nil

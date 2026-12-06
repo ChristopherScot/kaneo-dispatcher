@@ -38,6 +38,7 @@ type Reviewer struct {
 }
 
 type Payload struct {
+	AllowProposal             bool          `json:"allowPrerequisiteProposal,omitempty"`
 	SpecialistInstructions    string        `json:"specialistInstructions,omitempty"`
 	Reviewers                 []Reviewer    `json:"reviewers,omitempty"`
 	VerificationSeconds       int           `json:"verificationSeconds,omitempty"`

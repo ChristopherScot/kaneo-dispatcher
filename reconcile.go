@@ -41,16 +41,6 @@ type cardResult struct {
 	detail  string
 }
 
-// board is the part of /api/task/tasks/{project} the sweep reads.
-type board struct {
-	Data struct {
-		Columns []struct {
-			Slug  string `json:"slug"`
-			Tasks []card `json:"tasks"`
-		} `json:"columns"`
-	} `json:"data"`
-}
-
 // The author moves cards to in-progress before working. Retry a stale card
 // there through the author, which owns the resume and rework decisions.
 const strandedColumn = "in-progress"
@@ -123,11 +113,8 @@ func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep
 			return err
 		}
 	}
-	var b board
-	if err := d.kaneo(ctx, "/task/tasks/"+url.PathEscape(d.project), &b); err != nil {
-		return err
-	}
-	if err := d.flow.validateBoard(b); err != nil {
+	b, err := d.projectBoard(ctx)
+	if err != nil {
 		return err
 	}
 	var candidates []queuedCard

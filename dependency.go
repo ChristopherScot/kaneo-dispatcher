@@ -26,10 +26,12 @@ type parkedChild struct {
 }
 
 type dependencyHandoff struct {
-	ParkedVisit time.Time           `json:"parkedVisit,omitzero"`
-	Request     protocol.Dependency `json:"request"`
-	Parent      string              `json:"parent,omitempty"`
-	Hold        string              `json:"hold,omitempty"`
+	ProposalTitle string              `json:"proposalTitle,omitempty"`
+	CreateClaim   time.Time           `json:"createClaim,omitzero"`
+	ParkedVisit   time.Time           `json:"parkedVisit,omitzero"`
+	Request       protocol.Dependency `json:"request"`
+	Parent        string              `json:"parent,omitempty"`
+	Hold          string              `json:"hold,omitempty"`
 }
 
 func (h dependencyHandoff) edge(id string) taskRelation {
@@ -74,14 +76,22 @@ func (d *projectDispatcher) acceptDependency(ctx context.Context, cm *corev1.Con
 	if err := eligibility.gate(ctx, report.Task); err != nil {
 		return err
 	}
-	links, err = read.relations(ctx, report.Task)
-	if err != nil {
-		return err
-	}
-	read.links[report.Task] = append(links, h.edge(report.Task))
-	_, h.Hold, err = read.classifyDependencies(ctx, report.Task, h.Request.Task, true)
-	if err != nil {
-		return err
+	if report.Dependency.Task == proposalTask {
+		title, _, ok := proposalText(report.Dependency.Reason)
+		if !ok || command.FlowVersion < 2 || !payload.AllowProposal || command.Change != nil {
+			return blocked("invalid or unsupported prerequisite proposal")
+		}
+		h.ProposalTitle = title
+	} else {
+		links, err = read.relations(ctx, report.Task)
+		if err != nil {
+			return err
+		}
+		read.links[report.Task] = append(links, h.edge(report.Task))
+		_, h.Hold, err = read.classifyDependencies(ctx, report.Task, h.Request.Task, true)
+		if err != nil {
+			return err
+		}
 	}
 	if !read.fresh() || !eligibility.fresh() {
 		return errKaneoObservationChanged
@@ -143,7 +153,7 @@ func (r *workflowRead) includeHandoffs(cm *corev1.ConfigMap, except string) erro
 		if err != nil {
 			return err
 		}
-		if cmd == nil || cmd.Project != r.project || cmd.Handoff == nil || cmd.Handoff.Hold != "" || (cmd.Phase != dependencyPending && cmd.Outcome != cmd.Stage+"-dependency") {
+		if cmd == nil || cmd.Project != r.project || cmd.Handoff == nil || cmd.Handoff.Hold != "" || cmd.Handoff.Request.Task == proposalTask || (cmd.Phase != dependencyPending && cmd.Outcome != cmd.Stage+"-dependency") {
 			continue
 		}
 		if r.obligations == nil {
@@ -234,6 +244,15 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 		return blocked("waiting for the %s worker to release its lock", command.Stage)
 	}
 	h := command.Handoff
+	if h.ProposalTitle != "" {
+		active, err := d.commandJobActive(ctx, command)
+		if err != nil {
+			return err
+		}
+		if active {
+			return blocked("waiting for the reporting worker Job to finish")
+		}
+	}
 	event := command.Stage + "-dependency"
 	if h.Hold != "" {
 		event = command.Stage + "-blocked"
@@ -273,6 +292,9 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 	if !arrived && (task.Status != from || !work.enteredAt.Equal(visit)) {
 		// A later manual move supersedes the receipt and must never be overwritten.
 		if work.enteredAt.After(visit) {
+			if err := d.settleSupersededProposal(ctx, id, current); err != nil {
+				return err
+			}
 			return d.closeDependency(ctx, cm, id, current, task.Status, work.enteredAt, "dependency-superseded")
 		}
 		return errCardChanged
@@ -290,6 +312,22 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 		return blocked("yielding task repository changed")
 	}
 
+	if h.ProposalTitle != "" && h.Request.Task == proposalTask && h.Hold == "" {
+		return d.resolveProposal(ctx, cm, id, current)
+	}
+	if h.ProposalTitle != "" && h.Hold == "" {
+		ok, err := d.taskInRepository(ctx, h.Request.Task, command.Repo)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			current.Handoff.Hold = "The proposed prerequisite changed repository. Verify the ticket before resuming."
+			if arrived {
+				current.Handoff.ParkedVisit = work.enteredAt
+			}
+			return d.saveCommandRecord(ctx, cm, id, current)
+		}
+	}
 	read := d.readWorkflow()
 	read.applyingHandoff = id
 	var plan *workflow
@@ -355,7 +393,7 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 	if !arrived {
 		msg := "Waiting for prerequisite " + h.Request.Task + ". " + h.Request.Reason
 		if h.Hold != "" {
-			msg = h.Hold + " Reported prerequisite " + h.Request.Task + ". " + h.Request.Reason
+			msg = h.Hold + " Reported prerequisite: " + h.Request.Reason
 		}
 		if err := d.handoffNote(ctx, id, command.ID, msg); err != nil {
 			return err
@@ -373,6 +411,11 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 		}
 		plan.Parked[id] = parkedChild{Dependency: h.Request.Task, Visit: work.enteredAt}
 		if err := saveState(ctx, d.stateMaps, planMap, h.Parent, plan); err != nil {
+			return err
+		}
+	}
+	if h.Hold == "" && command.FlowVersion >= 2 {
+		if err := d.queuePrerequisite(ctx, h.Request.Task, command.Repo); err != nil {
 			return err
 		}
 	}
@@ -467,6 +510,15 @@ func (r *workflowRead) requireYieldedDependency(ctx context.Context, id string) 
 		return nil
 	}
 	x := cmd.Handoff.Request.Task
+	if cmd.Handoff.ProposalTitle != "" {
+		ok, err := r.taskInRepository(ctx, x, cmd.Repo)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return blocked("prerequisite %s changed repository", x)
+		}
+	}
 	task, err := r.workflowTask(ctx, x)
 	if err != nil {
 		return err
