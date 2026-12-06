@@ -47,7 +47,7 @@ func TestRenderMatchesRunJobScript(t *testing.T) {
 		}
 	}
 	command := &workerCommand{ID: "ABC234", Repo: "TestOwner/testrepo", Stage: "author"}
-	out, err := exec.Command("bash", script, "--render", testImage, command.Stage, "t1", command.Repo, command.ID).Output()
+	out, err := exec.CommandContext(t.Context(), "bash", script, "--render", testImage, command.Stage, "t1", command.Repo, command.ID).Output()
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
@@ -59,10 +59,7 @@ func TestRenderMatchesRunJobScript(t *testing.T) {
 	if err := yaml.UnmarshalStrict(out, &want); err != nil {
 		t.Fatalf("run-job.sh rendered no Job: %v", err)
 	}
-	got, err := jobLaunch{task: "t1", image: testImage}.render(command)
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := testLaunch(t, "t1").render(command)
 	// The one agreed difference: the script names the namespace, the
 	// dispatcher leaves it to its client.
 	got.Namespace = want.Namespace
@@ -81,15 +78,23 @@ func mustJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
+// testLaunch is a prepared launch on the embedded template and the test
+// image, as prepareJob returns one.
+func testLaunch(t *testing.T, task string) jobLaunch {
+	t.Helper()
+	job, err := parseWorkerJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return jobLaunch{task: task, image: testImage, job: job}
+}
+
 // What run-job.sh fills in, filled in the same way: the name, the labels on
 // Job and pod, the repository annotation, the pinned image and the argv.
 // Everything else is the template's, including the one-attempt shape.
 func TestRenderedJobIsOneAttemptOfTheCommand(t *testing.T) {
 	command := &workerCommand{ID: "ABC234", Repo: "TestOwner/testrepo", Stage: "author"}
-	job, err := jobLaunch{task: "t1", image: testImage}.render(command)
-	if err != nil {
-		t.Fatal(err)
-	}
+	job := testLaunch(t, "t1").render(command)
 	// No namespace: the dispatcher's namespaced client supplies its own,
 	// which need not be the one the homelab template names.
 	if job.Name != "kaneo-author-abc234" || job.Namespace != "" {
@@ -201,6 +206,14 @@ func TestRecordWithoutABackendReadsAsASessionAttempt(t *testing.T) {
 	if err != nil || command == nil || command.Backend != sessionBackend {
 		t.Fatalf("lastCommand(t1) = %+v, %v; want a %s attempt", command, err, sessionBackend)
 	}
+	// A backend this dispatcher does not know was written by a newer one.
+	// Nothing here knows how to settle that attempt, so the record is
+	// refused rather than treated as either backend.
+	legacy.Backend = "pool"
+	f.saveRecord("t1", legacy)
+	if command, err := f.d.lastCommand(t.Context(), "t1"); err == nil || !strings.Contains(err.Error(), "unknown backend") {
+		t.Fatalf("lastCommand(t1) = %+v, %v; want a refusal naming the unknown backend", command, err)
+	}
 }
 
 // A card labelled backend:job runs as a Job from either entry path: no
@@ -231,8 +244,8 @@ func TestOptedInCardRunsAsAJobFromEitherEntryPath(t *testing.T) {
 			if jobs[0].Name != jobName(command) || jobs[0].Labels["kaneo/command"] != command.ID || jobs[0].Labels["kaneo/task"] != "t1" {
 				t.Errorf("Job %s %v does not carry command %s", jobs[0].Name, jobs[0].Labels, command.ID)
 			}
-			if jobs[0].Namespace != "claude-pods" {
-				t.Errorf("Job landed in %q, want the client's namespace claude-pods", jobs[0].Namespace)
+			if jobs[0].Namespace != testNamespace {
+				t.Errorf("Job landed in %q, want the client's namespace %s", jobs[0].Namespace, testNamespace)
 			}
 			f.wantLog("msg=start project=proj task=T-1 repo=TestOwner/testrepo backend=job job=" + jobs[0].Name)
 			f.wantLog("msg=launched project=proj task=T-1 repo=TestOwner/testrepo backend=job job=" + jobs[0].Name)
@@ -481,7 +494,7 @@ func (f *fixture) jobDeletes() int {
 
 func (f *fixture) finishJobDelete(name string) {
 	f.t.Helper()
-	if err := f.cluster.Tracker().Delete(batchv1.SchemeGroupVersion.WithResource("jobs"), "claude-pods", name); err != nil {
+	if err := f.cluster.Tracker().Delete(batchv1.SchemeGroupVersion.WithResource("jobs"), testNamespace, name); err != nil {
 		f.t.Fatal(err)
 	}
 }

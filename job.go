@@ -88,12 +88,14 @@ func jobName(command *workerCommand) string {
 	return "kaneo-" + command.Stage + "-" + strings.ToLower(command.ID)
 }
 
-// jobLaunch is everything a Job needs besides the command, gathered before
-// the command is issued: a failure here must not leave an issued command
-// waiting out its retry timer for a Job that was never going to exist.
+// jobLaunch is everything a Job needs besides the command, gathered and
+// checked before the command is issued: a failure here must not leave an
+// issued command waiting out its retry timer for a Job that was never going
+// to exist, so render, which runs after, cannot fail.
 type jobLaunch struct {
 	task  string
 	image string
+	job   *batchv1.Job // the parsed template, filled in by render
 }
 
 func (d *dispatcher) prepareJob(ctx context.Context, task string) (jobLaunch, error) {
@@ -109,24 +111,36 @@ func (d *dispatcher) prepareJob(ctx context.Context, task string) (jobLaunch, er
 	if errs := validation.IsValidLabelValue(task); len(errs) > 0 {
 		return jobLaunch{}, fmt.Errorf("task %q cannot label a Job: %s", task, strings.Join(errs, "; "))
 	}
-	return jobLaunch{task: task, image: image}, nil
+	job, err := parseWorkerJob()
+	if err != nil {
+		return jobLaunch{}, err
+	}
+	return jobLaunch{task: task, image: image, job: job}, nil
+}
+
+// parseWorkerJob decodes the embedded template and checks the shape render
+// fills in: one worker container, and labels on the Job and its pod. The
+// template is a build-time constant, so a failure here is a build defect
+// that fails every opted-in card's launch loudly, not a condition to handle.
+func parseWorkerJob() (*batchv1.Job, error) {
+	var job batchv1.Job
+	if err := yaml.UnmarshalStrict(workerJobTemplate, &job); err != nil {
+		return nil, fmt.Errorf("worker Job template: %w", err)
+	}
+	if n := len(job.Spec.Template.Spec.Containers); n != 1 {
+		return nil, fmt.Errorf("worker Job template has %d containers, want the one worker", n)
+	}
+	if job.Labels == nil || job.Spec.Template.Labels == nil {
+		return nil, fmt.Errorf("worker Job template lacks labels on the Job or its pod; the log collector selects by them")
+	}
+	return &job, nil
 }
 
 // render fills the one attempt into the template exactly as run-job.sh
 // does: the name, the stage/task/command labels on Job and pod alike, the
 // repository annotation, the pinned image and the worker's argv.
-func (l jobLaunch) render(command *workerCommand) (*batchv1.Job, error) {
-	var job batchv1.Job
-	if err := yaml.UnmarshalStrict(workerJobTemplate, &job); err != nil {
-		return nil, fmt.Errorf("worker Job template: %w", err)
-	}
-	containers := job.Spec.Template.Spec.Containers
-	if len(containers) != 1 {
-		return nil, fmt.Errorf("worker Job template has %d containers, want the one worker", len(containers))
-	}
-	if job.Labels == nil || job.Spec.Template.Labels == nil {
-		return nil, fmt.Errorf("worker Job template lacks labels on the Job or its pod; the log collector selects by them")
-	}
+func (l jobLaunch) render(command *workerCommand) *batchv1.Job {
+	job := l.job
 	job.Name = jobName(command)
 	// The namespaced Jobs client says where the Job lands; the template's
 	// namespace is homelab's, and the dispatcher's is DISPATCH_NS.
@@ -139,9 +153,10 @@ func (l jobLaunch) render(command *workerCommand) (*batchv1.Job, error) {
 		job.Labels[key] = value
 		job.Spec.Template.Labels[key] = value
 	}
-	containers[0].Image = l.image
-	containers[0].Args = []string{command.Stage, l.task, command.Repo, command.ID}
-	return &job, nil
+	worker := &job.Spec.Template.Spec.Containers[0]
+	worker.Image = l.image
+	worker.Args = []string{command.Stage, l.task, command.Repo, command.ID}
+	return job
 }
 
 // launchJob creates the command's Job. The record already exists, so the
@@ -149,10 +164,7 @@ func (l jobLaunch) render(command *workerCommand) (*batchv1.Job, error) {
 // acknowledgment to wait for, as the session launch has, because the Job's
 // existence is the acknowledgment and its start report is the next signal.
 func (d *projectDispatcher) launchJob(ctx context.Context, c card, command *workerCommand, launch jobLaunch) error {
-	job, err := launch.render(command)
-	if err != nil {
-		return err
-	}
+	job := launch.render(command)
 	slog.Info("start", "project", d.project, "task", c.name(), "repo", command.Repo, "backend", jobBackend, "job", job.Name)
 	// AlreadyExists is this attempt, not a second worker: the name is the
 	// command's, so what exists is a create whose response was lost, retried.
@@ -165,17 +177,10 @@ func (d *projectDispatcher) launchJob(ctx context.Context, c card, command *work
 
 // settleJob is the Job backend's answer to the session pod's lock probe:
 // may anything from this command's attempt still write to the task branch?
-// Only a Job that is gone says no, and that is the one state accepted here.
-//
-// A session command has no Job and costs one NotFound, which makes the
-// check safe to run on any unfinished command, including a record an older
-// dispatcher rewrote without its backend. A Job still running is left to
-// finish or to be deleted by hand, as a held session lock is. A Job that
-// reached a terminal condition is deleted with foreground propagation: the
-// condition arrives while its pod may still be in the 180-second grace that
-// pushes a checkpoint, and under that policy the Job object outlives the
-// pod, so NotFound on a later pass is the proof the pod is gone. The log is
-// in Loki by then.
+// Only a Job that is gone says no, and that is the one state accepted here;
+// any other returns errWorkStarted. A finished Job is deleted on the way. A
+// session command has no Job and costs one NotFound, so the check is safe
+// on any unfinished command (see workerCommand.Backend).
 func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) error {
 	name := jobName(command)
 	job, err := d.jobs.Get(ctx, name, metav1.GetOptions{})
@@ -185,9 +190,15 @@ func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) erro
 	if err != nil {
 		return fmt.Errorf("check worker Job %s: %w", name, err)
 	}
+	// A running Job is left to finish or to be deleted by hand, as a held
+	// session lock is.
 	if !jobFinished(job) {
-		return fmt.Errorf("Job %s is active: %w", name, errWorkStarted)
+		return fmt.Errorf("worker Job %s is active: %w", name, errWorkStarted)
 	}
+	// The terminal condition arrives while the pod may still be in the
+	// 180-second grace that pushes a checkpoint. Under foreground propagation
+	// the Job object outlives its pod, so NotFound on a later pass is the
+	// proof the pod is gone. The log is in Loki by then.
 	if job.DeletionTimestamp == nil {
 		policy := metav1.DeletePropagationForeground
 		err := d.jobs.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &policy})
@@ -196,7 +207,7 @@ func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) erro
 		}
 		slog.Info("settling finished worker Job", "job", name, "command", command.ID)
 	}
-	return fmt.Errorf("Job %s is settling: %w", name, errWorkStarted)
+	return fmt.Errorf("worker Job %s is settling: %w", name, errWorkStarted)
 }
 
 // jobFinished is a terminal Job condition. It says the controller is done

@@ -327,7 +327,8 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	// attempt or an unfinished previous one is a session attempt: the pod may
 	// still hold the previous attempt even when the card now selects a Job.
 	// A previous Job attempt is settled in issueCommand.
-	probePod := backend == sessionBackend || (previous != nil && previous.Phase != "finished" && previous.Backend == sessionBackend)
+	sessionAttemptOpen := previous != nil && previous.Phase != "finished" && previous.Backend == sessionBackend
+	probePod := backend == sessionBackend || sessionAttemptOpen
 	var launch jobLaunch
 	if backend == jobBackend {
 		if launch, err = d.prepareJob(ctx, c.ID); err != nil {

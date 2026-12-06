@@ -31,8 +31,8 @@ step with the column graph written down in
    pod is ready, bounded at ten minutes. The `session-sleep` CronJob in
    `claude-pods/` is the matching sleep. A wake that fails is logged for
    the card and nothing is exec'd; the sweep below is the retry. The Job
-   backend wakes nothing unless the card's previous attempt ran on a
-   session pod, whose lock must be probed before anything replaces it.
+   backend wakes nothing unless the card's previous, unfinished attempt ran
+   on a session pod, whose lock must be probed before anything replaces it.
 5. The card is re-read after waking. If its project or column changed, the
    launch is skipped. The pod's lock file is probed with `flock -n`, the same file the
    scripts lock. A pod that is already running a stage is left alone and

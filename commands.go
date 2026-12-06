@@ -116,8 +116,14 @@ func readCommand(cm *corev1.ConfigMap, id string) (*workerCommand, error) {
 	if command.ID == "" || command.Stage == "" || command.Phase == "" {
 		return nil, fmt.Errorf("invalid command for %s", id)
 	}
-	if command.Backend == "" {
+	switch command.Backend {
+	case "":
 		command.Backend = sessionBackend // see the field
+	case sessionBackend, jobBackend:
+	default:
+		// Written by a dispatcher newer than this one; nothing here knows how
+		// to settle such an attempt, so nothing here may replace it.
+		return nil, fmt.Errorf("invalid command for %s: unknown backend %q", id, command.Backend)
 	}
 	return &command, nil
 }

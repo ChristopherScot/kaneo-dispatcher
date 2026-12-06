@@ -250,7 +250,7 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 	}
 	err := d.settleJob(ctx, command)
 	if errors.Is(err, errWorkStarted) {
-		return blocked("waiting for the reporting worker Job to finish: %v", err)
+		return blocked("waiting for the reporting worker: %v", err)
 	}
 	if err != nil {
 		return err
