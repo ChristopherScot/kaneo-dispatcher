@@ -83,21 +83,44 @@ func TestSleepCronOutwaitsTheWake(t *testing.T) {
 	}
 }
 
-// The Role scopes the scale grant by name. A rename of the set here
+// The Role scopes the StatefulSet grants by name. A rename of a set here
 // that missed rbac.yaml would fail at runtime as a 403, hours later via
-// the sweep, so the name in the Role is held to the one in the code.
-func TestRoleNamesTheSetTheWakeScales(t *testing.T) {
+// the sweep, so the names in the Role are held to the ones in the code:
+// only the session set may be scaled, and both sets may be read.
+func TestRoleNamesTheSetsTheCodeReaches(t *testing.T) {
 	src, err := os.ReadFile("rbac.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := regexp.MustCompile(`resources: \["statefulsets(?:/scale)?"\]\s+resourceNames: \["([^"]*)"\]`).FindAllSubmatch(src, -1)
-	if len(names) == 0 {
-		t.Fatal("rbac.yaml scopes nothing by name; the scale grant must be scoped to " + sessionSet)
+	grants := regexp.MustCompile(`resources: \["(statefulsets(?:/scale)?)"\]\s+resourceNames: \[([^\]]*)\]`).FindAllSubmatch(src, -1)
+	if len(grants) == 0 {
+		t.Fatal("rbac.yaml scopes nothing by name; the StatefulSet grants must be scoped")
 	}
-	for _, n := range names {
-		if got := string(n[1]); got != sessionSet {
-			t.Errorf("rbac.yaml scopes a grant to %q, want %q", got, sessionSet)
+	for _, g := range grants {
+		want := `"` + sessionSet + `"`
+		if string(g[1]) == "statefulsets" {
+			want += `, "` + taskSet + `"`
+		}
+		if got := string(g[2]); got != want {
+			t.Errorf("rbac.yaml scopes %s to [%s], want [%s]", g[1], got, want)
+		}
+	}
+}
+
+// The Job backend's verbs, so a dropped one fails here and not as a 403 on
+// the first opted-in card.
+func TestRoleGrantsTheJobBackendItsVerbs(t *testing.T) {
+	src, err := os.ReadFile("rbac.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`resources: \["jobs"\]\s+verbs: \[([^\]]*)\]`).FindSubmatch(src)
+	if m == nil {
+		t.Fatal("rbac.yaml grants nothing on batch/jobs")
+	}
+	for _, verb := range []string{"create", "get", "delete"} {
+		if !strings.Contains(string(m[1]), `"`+verb+`"`) {
+			t.Errorf("rbac.yaml grants %s on jobs, want %s too", m[1], verb)
 		}
 	}
 }

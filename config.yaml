@@ -72,8 +72,8 @@ ingress:
         - dispatch.home.chrisscotmartin.com
 
 # What the tool does not generate: the Role that lets this pod wake the
-# session StatefulSet and exec into its pods, bound to the ServiceAccount
-# the secrets block creates.
+# session StatefulSet and exec into its pods, or run a command as a worker
+# Job, bound to the ServiceAccount the secrets block creates.
 manifests:
     - rbac.yaml
 

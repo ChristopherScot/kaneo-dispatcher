@@ -29,7 +29,7 @@ func TestNewOwnerRepoWorksInEveryStage(t *testing.T) {
 
 func TestOutsideOwnerCannotIssueCommand(t *testing.T) {
 	f := newFixture(t)
-	if _, err := f.d.issueCommand(t.Context(), "task", "Other/repo", authorColumn, routes[authorColumn], workState{}); err == nil {
+	if _, err := f.d.issueCommand(t.Context(), "task", "Other/repo", authorColumn, routes[authorColumn], workState{}, sessionBackend); err == nil {
 		t.Fatal("issued outside-owner command")
 	}
 	if len(f.github.calls()) != 0 || f.kaneo.calls() != 0 {

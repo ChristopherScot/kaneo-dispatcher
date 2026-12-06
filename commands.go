@@ -36,17 +36,30 @@ type workerCommand struct {
 	MergeSHA            string             `json:"mergeSHA,omitempty"`
 	ID                  string             `json:"id"`
 	Repo                string             `json:"repo"`
-	Stage               string             `json:"stage"`
-	Phase               string             `json:"phase"`
-	Column              string             `json:"column"`
-	Visit               time.Time          `json:"visit"`
-	IssuedAt            time.Time          `json:"issuedAt"`
-	StartedAt           time.Time          `json:"startedAt"`
-	Outcome             string             `json:"outcome,omitempty"`
+	// Backend is where this attempt was launched: "job" for a worker Job,
+	// "session" for a session pod. Empty on records from before the Job
+	// backend existed, which ran on session pods.
+	Backend   string    `json:"backend,omitempty"`
+	Stage     string    `json:"stage"`
+	Phase     string    `json:"phase"`
+	Column    string    `json:"column"`
+	Visit     time.Time `json:"visit"`
+	IssuedAt  time.Time `json:"issuedAt"`
+	StartedAt time.Time `json:"startedAt"`
+	Outcome   string    `json:"outcome,omitempty"`
 }
 
 func (d *dispatcher) commandStore(ctx context.Context) (*corev1.ConfigMap, error) {
 	return loadStateMap(ctx, d.stateMaps, commandMap)
+}
+
+// lastCommand is the card's latest command record, or nil if it has none.
+func (d *dispatcher) lastCommand(ctx context.Context, id string) (*workerCommand, error) {
+	cm, err := d.commandStore(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return readCommand(cm, id)
 }
 
 // The command store holds two kinds of key besides bare task-id command
@@ -101,7 +114,11 @@ func readCommand(cm *corev1.ConfigMap, id string) (*workerCommand, error) {
 	return &command, nil
 }
 
-func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column string, st stage, work workState) (*workerCommand, error) {
+// issueCommand records one attempt at a stage for the given backend, after
+// every check that the previous attempt is over. The record is what a worker
+// on either backend fetches its frozen prompt by, and what every later
+// report is fenced against.
+func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column string, st stage, work workState, backend string) (*workerCommand, error) {
 	if err := d.requireRepository(repo); err != nil {
 		return nil, err
 	}
@@ -138,16 +155,14 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 			return nil, errWorkStarted
 		}
 	}
+	// The old attempt's Job, if it had one, must be gone before anything
+	// replaces it; the session pod's lock was probed by the caller.
 	if old != nil && (old.Phase == "issued" || old.Phase == "running") {
-		active, err := d.commandJobActive(ctx, old)
-		if err != nil {
+		if err := d.settleJob(ctx, old); err != nil {
 			return nil, err
 		}
-		if active {
-			return nil, errWorkStarted
-		}
 	}
-	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Stage: st.name(), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
+	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Backend: backend, Stage: st.name(), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
 	// Re-read the live repo and both revisions even for an interrupted redirect.
 	// Reuse its identity for idempotent notes until the move has actually landed.
 	if retryBase && old.Repo == repo {

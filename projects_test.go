@@ -198,7 +198,7 @@ func TestConcurrentProjectIssuanceHasOneSharedWinner(t *testing.T) {
 		scope *projectDispatcher
 	}{{"a", f.d}, {"b", second}} {
 		go func() {
-			cmd, err := item.scope.issueCommand(ctx, item.id, "TestOwner/testrepo", authorColumn, routes[authorColumn], workState{enteredAt: base})
+			cmd, err := item.scope.issueCommand(ctx, item.id, "TestOwner/testrepo", authorColumn, routes[authorColumn], workState{enteredAt: base}, sessionBackend)
 			results <- result{item.id, cmd, err}
 		}()
 	}

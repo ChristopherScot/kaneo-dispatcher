@@ -24,20 +24,29 @@ step with the column graph written down in
    payload carries no labels - resolved to `owner/name`, and checked
    against `NIGHTLY_OWNER` (`ChristopherScot` in production). Every stage accepts
    any repository under that exact GitHub owner, including new repositories.
-4. The `claude-session` StatefulSet is woken: scaled to one past the
-   highest ordinal `routes` names and waited on until every pod is
-   ready, bounded at ten minutes. The `session-sleep` CronJob in
+   The same labels select the card's execution backend: a session pod unless
+   the card carries `backend:job` (see Execution backends below).
+4. On the session backend, the `claude-session` StatefulSet is woken: scaled
+   to one past the highest ordinal `routes` names and waited on until every
+   pod is ready, bounded at ten minutes. The `session-sleep` CronJob in
    `claude-pods/` is the matching sleep. A wake that fails is logged for
-   the card and nothing is exec'd; the sweep below is the retry.
+   the card and nothing is exec'd; the sweep below is the retry. The Job
+   backend wakes nothing unless the card's previous attempt ran on a
+   session pod, whose lock must be probed before anything replaces it.
 5. The card is re-read after waking. If its project or column changed, the
    launch is skipped. The pod's lock file is probed with `flock -n`, the same file the
    scripts lock. A pod that is already running a stage is left alone and
    the card stays where it is: moving it again later is the retry.
-6. The stage is launched detached through the Kubernetes exec API. The
-   dispatcher waits up to 20 seconds for the worker to acknowledge acquiring
-   its lock before reporting a successful launch. A competing worker is
-   skipped; an absent executable or missing acknowledgment is an error.
-   The accepted stage outlives the dispatcher and receives the task id, repo and durable command ID. Workers without the command protocol are refused before execution.
+6. The command is recorded, with the backend it was issued on, and launched
+   there. On the session backend the stage is launched detached through the
+   Kubernetes exec API. The dispatcher waits up to 20 seconds for the worker
+   to acknowledge acquiring its lock before reporting a successful launch. A
+   competing worker is skipped; an absent executable or missing
+   acknowledgment is an error. The accepted stage outlives the dispatcher
+   and receives the task id, repo and durable command ID. Workers without
+   the command protocol are refused before execution. On the Job backend
+   the dispatcher creates the command's Job; its worker fetches the same
+   frozen prompt by command ID and reports the same way.
 
 `POST /reconcile`, behind the same signature, checks active and human-review
 cards for a merged PR and moves them to Done. It uses the newest matching
@@ -74,6 +83,84 @@ after the command's stage, repository, dependencies and column visit are checked
 
 Historical work-start comments are still recognized during rollout. New workers
 report starts to the dispatcher rather than posting their own receipt comments.
+
+## Execution backends
+
+Every command runs on one of two backends, chosen when it is issued and
+recorded on it as `backend`:
+
+- `session` (the default): the stage is exec'd into its role-pinned
+  `claude-session` pod, as above.
+- `job`: the command runs as one Kubernetes Job on the `claude-task` image,
+  on a pod that owns nothing durable. `worker-job.yaml` is the Job, a
+  byte-for-byte copy of `claude-pods/worker/job.yaml` in the homelab
+  repository, which `tests/worker-job.sh` and `verify-job.sh` there hold to
+  its shape; `TestWorkerJobTemplateMatchesHomelab` holds the copy equal when
+  `HOMELAB_CHECKOUT` is set, as CI does. The dispatcher fills in the one
+  attempt the way `run-job.sh` there does: the name
+  `kaneo-<stage>-<command id, lowercased>`, the `kaneo/stage`, `kaneo/task`
+  and `kaneo/command` labels on Job and pod, the `kaneo/repo` annotation,
+  the worker's argv and the image. The image is read from the `claude-task`
+  StatefulSet, where argocd-image-updater pins it by digest; a bare tag is
+  refused, so an attempt records the exact image it ran and a build landing
+  on `:latest` changes only later attempts. Changing the spec is a change to
+  both repositories and a dispatcher rollout.
+
+A card selects the Job backend with a `backend:job` label, read at launch
+like its `repo:` label; `backend:session` says the default out loud, and any
+other `backend:` value, or two of them, holds the card with the reason. The
+label is per card and visible on it. There is no dispatcher-side switch: the
+session backend stays the default until a later change says otherwise, and
+the migration parent and its children stay on it. Opt in disposable
+standalone test tickets, not children of a frozen plan.
+
+Switching the label affects the next attempt only. Nothing replaces an
+attempt that may still be writing to the task branch, on either backend:
+
+- A previous session attempt is settled the way the session path settles
+  it - the pod's lock is probed, after waking the set - even when the card
+  now selects a Job.
+- A previous Job attempt is settled by its Job. One that is still running
+  is left to finish or to be deleted by hand
+  (`kubectl delete job <name> -n claude-pods --cascade=foreground`), whatever its age; the
+  Job's existence is the lock. One that reached a terminal condition is
+  deleted by the dispatcher with foreground propagation and waited out: the
+  condition is set while the pod may still be inside its 180-second grace,
+  pushing a checkpoint, and under that policy the Job object outlives the
+  pod, so only its absence proves the pod gone. Its log is in Loki by then.
+  This check runs for every unfinished command, whatever its recorded
+  backend, so a record an older dispatcher rewrote without the field is
+  still safe. A Job that cannot start - a permanent image pull failure -
+  never reaches a terminal condition and holds its card until it is
+  inspected and deleted.
+
+A Job's completion is not the stage's: only the worker's report moves the
+card, as on a session pod. A create whose response was lost has still
+created the Job; the name is the command's, so a retry meets its own Job
+instead of making another, and the issued command keeps its 15-minute
+unclaimed timer either way. Duplicate deliveries and the sweep share one
+command record and one Job. Both backends keep the one stage slot, the
+dependency and manual gates, the frozen prompt and the exact PR/head checks.
+What the Job path drops is the pod: no ordinal names it, no wake covers it,
+and no per-pod repository list vets it. The command's owner-scoped
+repository, its start validation and its merge authorization are the whole
+of its permission.
+
+Records gain an optional `backend` field; older records have none and ran
+on session pods. An older dispatcher reads them as before, and a worker on
+either backend reports to the same endpoint, so the change deploys under
+running work. Nothing moves an active attempt: a deployment, a label change
+or a new image reaches only the next command.
+
+The first opted-in card is the live check this change has not had: a
+disposable standalone ticket on a scratch repository with `backend:job`,
+moved to To Do, should produce one `kaneo-author-<command>` Job and a
+command record naming it, with the worker's start accepted by the dispatcher.
+Then `kubectl delete pod` on its worker should land a `stash:` checkpoint,
+the command should settle (Job gone) before a replacement is issued, and the
+replacement's worker should resume that SHA. Record the command and attempt
+IDs and the SHA on the card. Verify alongside that a card without the label
+still lands in a session pod.
 
 ## Project configuration
 
@@ -708,6 +795,8 @@ change is deployed.
 main.go        process lifecycle: logging, timeouts, shutdown
 server.go      routes, metrics middleware, the bounded signed read
 dispatch.go    the column table, label lookup, wake, busy probe, launch
+job.go         the Job backend: label selection, Job rendering, create, settle
+worker-job.yaml the worker Job, copied from homelab's claude-pods/worker/job.yaml
 queue.go       priority/FIFO ordering and durable stage admission
 launch.sh      detached launch and worker acceptance handshake
 http.go        authenticated JSON requests and response validation
@@ -716,9 +805,9 @@ promote.go     the daily backlog promotion and its gates
 usage.go       the work account's usage, from usage.sh in a session pod
 workflow.go    dependency gates and durable sequential parent queues
 workflow_fsm.go looplab/fsm transition table, also used by make graph
-kube.go        exec and the StatefulSet wake through the API server,
-               with the pod's own identity
-rbac.yaml      the Role that allows both; listed in config.yaml
+kube.go        exec, the StatefulSet wake and the task image read through
+               the API server, with the pod's own identity
+rbac.yaml      the Role that allows those and the worker Jobs; listed in config.yaml
 config.yaml    what this service is, for homelabctl
 deploy/        Kubernetes manifests, rendered from config.yaml
 ```

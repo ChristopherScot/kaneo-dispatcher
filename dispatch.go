@@ -99,9 +99,10 @@ type dispatcher struct {
 	apiKey         string // Kaneo: reads a card's labels, and the board
 	secret         []byte // the HMAC key Kaneo signs deliveries with
 	ghToken        string
-	stale          time.Duration // grace period after a worker starts
-	unclaimed      time.Duration // retry delay when no worker has started
-	jobs           typedbatchv1.JobInterface
+	stale          time.Duration                  // grace period after a worker starts
+	unclaimed      time.Duration                  // retry delay when no worker has started
+	jobs           typedbatchv1.JobInterface      // worker Jobs, named after their commands
+	workerImage    imageReader                    // the task image a worker Job runs
 	stateMaps      typedcorev1.ConfigMapInterface // the runtime ConfigMaps: workflows, commands, promotion
 	kaneoLimit     kaneoCooldown
 	sweepMu        sync.Mutex // prevent overlapping asynchronous sweeps
@@ -189,6 +190,7 @@ func fromEnv() (*dispatcher, error) {
 		exec:         pods.exec,
 		stateMaps:    pods.maps,
 		jobs:         pods.jobs,
+		workerImage:  pods.image,
 		wake:         pods.wake,
 		usage:        pods.usage,
 		minRemaining: minRemaining,
@@ -301,7 +303,11 @@ var (
 	errWorkStarted = errors.New("worker already started this stage")
 )
 
-// runStage wakes the pods, rechecks the card and waits for worker acceptance.
+// runStage is one attempt at a card's stage, from either entry path: the
+// gates, the backend the card selects, the card re-read, the command, and
+// the launch on that backend. The session backend wakes the stage's pod and
+// execs into it; the Job backend creates a Job. Both issue the same command
+// with the same frozen prompt, and a worker on either reports the same way.
 func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage, c card, column string) error {
 	if err := d.requireRepository(repo); err != nil {
 		return err
@@ -309,9 +315,34 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	if err := d.workflowGate(ctx, c.ID); err != nil {
 		return err
 	}
+	backend, err := d.taskBackend(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	// The stage's session pod may hold this card's previous attempt even when
+	// the card now selects a Job, so its lock is probed whenever the new or
+	// the previous attempt is a session one; a previous Job is settled in
+	// issueCommand. A record an older dispatcher rewrote has no backend and
+	// counts as a session one, the direction that probes rather than skips.
+	probePod := backend == sessionBackend
+	if !probePod {
+		previous, err := d.lastCommand(ctx, c.ID)
+		if err != nil {
+			return err
+		}
+		probePod = previous != nil && previous.Phase != "finished" && previous.Backend != jobBackend
+	}
+	var launch jobLaunch
+	if backend == jobBackend {
+		if launch, err = d.prepareJob(ctx, c.ID); err != nil {
+			return err
+		}
+	}
 	// Wake every routed pod; the StatefulSet may be scaled to zero.
-	if err := d.wake(ctx); err != nil {
-		return fmt.Errorf("wake: %w", err)
+	if probePod {
+		if err := d.wake(ctx); err != nil {
+			return fmt.Errorf("wake: %w", err)
+		}
 	}
 	// Waking can take minutes. A human may have moved the card meanwhile.
 	var current struct {
@@ -344,18 +375,29 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	if err := d.workflowGate(ctx, c.ID); err != nil {
 		return err
 	}
-	pod := st.pod()
-	busy, err := d.podIsBusy(ctx, pod)
+	if probePod {
+		busy, err := d.podIsBusy(ctx, st.pod())
+		if err != nil {
+			return err
+		}
+		if busy {
+			return errPodBusy
+		}
+	}
+	command, err := d.issueCommand(ctx, c.ID, repo, column, st, work, backend)
 	if err != nil {
 		return err
 	}
-	if busy {
-		return errPodBusy
+	if backend == jobBackend {
+		return d.launchJob(ctx, c, command, launch)
 	}
-	command, err := d.issueCommand(ctx, c.ID, repo, column, st, work)
-	if err != nil {
-		return err
-	}
+	return d.launchSession(ctx, c, st, command)
+}
+
+// launchSession execs the stage script in its session pod and waits for the
+// worker to acknowledge its lock; the accepted run continues detached.
+func (d *projectDispatcher) launchSession(ctx context.Context, c card, st stage, command *workerCommand) error {
+	pod, repo := st.pod(), command.Repo
 	slog.Info("start", "project", d.project, "task", c.name(), "repo", repo, "pod", pod, "script", path.Base(st.script))
 	// The worker acknowledges its lock before continuing detached.
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -447,20 +489,13 @@ func (d *dispatcher) repoForTask(ctx context.Context, id string) (repo string, o
 }
 
 func (d *dispatcher) taskRepositories(ctx context.Context, id string) ([]string, error) {
-	// /api/label/task/{id}, not /api/task/{id}: the task endpoint does not
-	// return labels at all.
-	var labels []struct {
-		Name string `json:"name"`
-	}
-	if err := d.kaneo(ctx, "/label/task/"+url.PathEscape(id), &labels); err != nil {
+	labels, err := d.taskLabels(ctx, id)
+	if err != nil {
 		return nil, err
-	}
-	if labels == nil {
-		return nil, fmt.Errorf("invalid labels for %s", id)
 	}
 	var repos []string
 	for _, l := range labels {
-		if r, found := strings.CutPrefix(l.Name, "repo:"); found {
+		if r, found := strings.CutPrefix(l, "repo:"); found {
 			if !strings.Contains(r, "/") {
 				r = d.owner + "/" + r
 			}
@@ -468,6 +503,25 @@ func (d *dispatcher) taskRepositories(ctx context.Context, id string) ([]string,
 		}
 	}
 	return repos, nil
+}
+
+// taskLabels is every label name on a card. /api/label/task/{id}, not
+// /api/task/{id}: the task endpoint does not return labels at all.
+func (d *dispatcher) taskLabels(ctx context.Context, id string) ([]string, error) {
+	var labels []struct {
+		Name string `json:"name"`
+	}
+	if err := d.kaneo(ctx, "/label/task/"+url.PathEscape(id), &labels); err != nil {
+		return nil, err
+	}
+	if labels == nil {
+		return nil, fmt.Errorf("task labels for %s are not an array", id)
+	}
+	names := make([]string, len(labels))
+	for i, l := range labels {
+		names[i] = l.Name
+	}
+	return names, nil
 }
 
 // kaneo GETs a path under /api and decodes the JSON it returns.
