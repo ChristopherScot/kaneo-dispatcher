@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/yaml"
 )
 
 // The embedded template is the homelab repository's job.yaml, byte for
@@ -30,6 +34,53 @@ func TestWorkerJobTemplateMatchesHomelab(t *testing.T) {
 	}
 }
 
+// The dispatcher and homelab's run-job.sh fill the same template by the same
+// rule, so one name finds a Job from either launcher and the log collector
+// selects both alike. The rule lives in both repositories; this holds the
+// two copies equal, as the test above holds the template. run-job.sh
+// --render needs bash and yq, which CI's runner has.
+func TestRenderMatchesRunJobScript(t *testing.T) {
+	script := homelabPath(t, "claude-pods/worker/run-job.sh")
+	for _, tool := range []string{"bash", "yq"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("run-job.sh --render needs %s", tool)
+		}
+	}
+	command := &workerCommand{ID: "ABC234", Repo: "TestOwner/testrepo", Stage: "author"}
+	out, err := exec.Command("bash", script, "--render", testImage, command.Stage, "t1", command.Repo, command.ID).Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			err = fmt.Errorf("%w: %s", err, exit.Stderr)
+		}
+		t.Fatalf("run-job.sh --render: %v", err)
+	}
+	var want batchv1.Job
+	if err := yaml.UnmarshalStrict(out, &want); err != nil {
+		t.Fatalf("run-job.sh rendered no Job: %v", err)
+	}
+	got, err := jobLaunch{task: "t1", image: testImage}.render(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The one agreed difference: the script names the namespace, the
+	// dispatcher leaves it to its client.
+	got.Namespace = want.Namespace
+	gotJSON, wantJSON := mustJSON(t, got), mustJSON(t, &want)
+	if gotJSON != wantJSON {
+		t.Errorf("render differs from run-job.sh --render\n got: %s\nwant: %s", gotJSON, wantJSON)
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 // What run-job.sh fills in, filled in the same way: the name, the labels on
 // Job and pod, the repository annotation, the pinned image and the argv.
 // Everything else is the template's, including the one-attempt shape.
@@ -39,8 +90,10 @@ func TestRenderedJobIsOneAttemptOfTheCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if job.Name != "kaneo-author-abc234" || job.Namespace != "claude-pods" {
-		t.Errorf("Job is %s/%s, want claude-pods/kaneo-author-abc234", job.Namespace, job.Name)
+	// No namespace: the dispatcher's namespaced client supplies its own,
+	// which need not be the one the homelab template names.
+	if job.Name != "kaneo-author-abc234" || job.Namespace != "" {
+		t.Errorf("Job is %q/%s, want kaneo-author-abc234 with the namespace left to the client", job.Namespace, job.Name)
 	}
 	want := map[string]string{"app": "kaneo-worker", "kaneo/backend": "job", "kaneo/stage": "author", "kaneo/task": "t1", "kaneo/command": "ABC234"}
 	for name, labels := range map[string]map[string]string{"Job": job.Labels, "pod": job.Spec.Template.Labels} {
@@ -88,17 +141,17 @@ func TestJobIsNotPreparedOnAMutableTagOrAnUnlabelableTask(t *testing.T) {
 		t.Fatalf("pinned image refused: %v", err)
 	}
 	if _, err := f.d.prepareJob(t.Context(), "not a label"); err == nil || !strings.Contains(err.Error(), "cannot label") {
-		t.Errorf("unlabelable task: %v", err)
+		t.Errorf("prepareJob(%q) = %v, want an error saying it cannot label a Job", "not a label", err)
 	}
 	f.d.workerImage = func(context.Context) (string, error) { return "ghcr.io/test/claude-task:latest", nil }
 	if _, err := f.d.prepareJob(t.Context(), "t1"); err == nil || !strings.Contains(err.Error(), "not digest-pinned") {
-		t.Errorf("mutable tag: %v", err)
+		t.Errorf("prepareJob on a bare tag = %v, want a refusal saying not digest-pinned", err)
 	}
 	f.d.workerImage = func(context.Context) (string, error) {
 		return "", errors.New("statefulsets.apps \"claude-task\" is forbidden")
 	}
 	if _, err := f.d.prepareJob(t.Context(), "t1"); err == nil || !strings.Contains(err.Error(), "forbidden") {
-		t.Errorf("unreadable image: %v", err)
+		t.Errorf("prepareJob with an unreadable image = %v, want the API server's forbidden error", err)
 	}
 }
 
@@ -109,12 +162,12 @@ func TestBackendLabelSelectsTheBackend(t *testing.T) {
 		want   string
 		refuse string
 	}{
-		{"Default", []string{"repo:testrepo"}, sessionBackend, ""},
-		{"Job", []string{"repo:testrepo", "backend:job"}, jobBackend, ""},
-		{"Session", []string{"backend:session"}, sessionBackend, ""},
-		{"Repeated", []string{"backend:job", "backend:job"}, jobBackend, ""},
-		{"Unknown", []string{"backend:pool"}, "", "names no execution backend"},
-		{"Both", []string{"backend:job", "backend:session"}, "", "more than one execution backend"},
+		{name: "Default", labels: []string{"repo:testrepo"}, want: sessionBackend},
+		{name: "Job", labels: []string{"repo:testrepo", "backend:job"}, want: jobBackend},
+		{name: "Session", labels: []string{"backend:session"}, want: sessionBackend},
+		{name: "Repeated", labels: []string{"backend:job", "backend:job"}, want: jobBackend},
+		{name: "Unknown", labels: []string{"backend:pool"}, refuse: "names no execution backend"},
+		{name: "Both", labels: []string{"backend:job", "backend:session"}, refuse: "more than one execution backend"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -130,6 +183,23 @@ func TestBackendLabelSelectsTheBackend(t *testing.T) {
 				t.Fatalf("taskBackend = %q, %v; want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// A record from before the field existed, or one an older dispatcher rewrote
+// during a rollout, has no backend in the store and ran on a session pod.
+func TestRecordWithoutABackendReadsAsASessionAttempt(t *testing.T) {
+	f := newFixture(t)
+	f.stale("to-do")
+	legacy := commandFor(t, f, "to-do")
+	legacy.Backend = ""
+	f.saveRecord("t1", legacy)
+	if cm, err := f.d.commandStore(t.Context()); err != nil || strings.Contains(cm.Data["t1"], "backend") {
+		t.Fatalf("stored record = %s, %v; want one without a backend field", cm.Data["t1"], err)
+	}
+	command, err := f.d.lastCommand(t.Context(), "t1")
+	if err != nil || command == nil || command.Backend != sessionBackend {
+		t.Fatalf("lastCommand(t1) = %+v, %v; want a %s attempt", command, err, sessionBackend)
 	}
 }
 
@@ -160,6 +230,9 @@ func TestOptedInCardRunsAsAJobFromEitherEntryPath(t *testing.T) {
 			}
 			if jobs[0].Name != jobName(command) || jobs[0].Labels["kaneo/command"] != command.ID || jobs[0].Labels["kaneo/task"] != "t1" {
 				t.Errorf("Job %s %v does not carry command %s", jobs[0].Name, jobs[0].Labels, command.ID)
+			}
+			if jobs[0].Namespace != "claude-pods" {
+				t.Errorf("Job landed in %q, want the client's namespace claude-pods", jobs[0].Namespace)
 			}
 			f.wantLog("msg=start project=proj task=T-1 repo=TestOwner/testrepo backend=job job=" + jobs[0].Name)
 			f.wantLog("msg=launched project=proj task=T-1 repo=TestOwner/testrepo backend=job job=" + jobs[0].Name)
@@ -222,7 +295,7 @@ func TestUnstartedJobIsReplacedOnlyOnceItIsGone(t *testing.T) {
 	f.signed("/", move("t1", "to-do"))
 	first, err := f.d.lastCommand(t.Context(), "t1")
 	if err != nil || first == nil {
-		t.Fatal(err)
+		t.Fatalf("lastCommand(t1) = %+v, %v; want the issued command", first, err)
 	}
 	first.IssuedAt = time.Now().Add(-time.Hour)
 	f.saveRecord("t1", first)
@@ -279,7 +352,7 @@ func TestSwitchingToSessionsSettlesThePreviousJob(t *testing.T) {
 	f.signed("/", move("t1", "to-do"))
 	previous, err := f.d.lastCommand(t.Context(), "t1")
 	if err != nil || previous == nil {
-		t.Fatal(err)
+		t.Fatalf("lastCommand(t1) = %+v, %v; want the issued command", previous, err)
 	}
 	previous.Phase = "running"
 	previous.StartedAt = time.Now().Add(-24 * time.Hour)
@@ -365,8 +438,10 @@ func (f *fixture) workerJobs() []batchv1.Job {
 // request whose response never arrived.
 func (f *fixture) loseJobCreateReply() {
 	f.cluster.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
-		job := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
-		if err := f.cluster.Tracker().Add(job); err != nil {
+		create := a.(k8stesting.CreateAction)
+		// Created in the request's namespace, as the API server places an
+		// object that names none.
+		if err := f.cluster.Tracker().Create(batchv1.SchemeGroupVersion.WithResource("jobs"), create.GetObject(), create.GetNamespace()); err != nil {
 			return true, nil, err
 		}
 		return true, nil, apierrors.NewTimeoutError("lost create response", 1)

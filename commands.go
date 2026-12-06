@@ -37,8 +37,13 @@ type workerCommand struct {
 	ID                  string             `json:"id"`
 	Repo                string             `json:"repo"`
 	// Backend is where this attempt was launched: "job" for a worker Job,
-	// "session" for a session pod. Empty on records from before the Job
-	// backend existed, which ran on session pods.
+	// "session" for a session pod. Records from before the field existed,
+	// and records an older dispatcher rewrote during a rollout, carry none in
+	// the store; readCommand reads those as session attempts, the direction
+	// that probes a pod rather than skipping it, so a loaded record always
+	// names its backend. settleJob runs for every unfinished command
+	// regardless, so a Job attempt an older dispatcher relabelled this way
+	// is still settled before it is replaced.
 	Backend   string    `json:"backend,omitempty"`
 	Stage     string    `json:"stage"`
 	Phase     string    `json:"phase"`
@@ -111,13 +116,17 @@ func readCommand(cm *corev1.ConfigMap, id string) (*workerCommand, error) {
 	if command.ID == "" || command.Stage == "" || command.Phase == "" {
 		return nil, fmt.Errorf("invalid command for %s", id)
 	}
+	if command.Backend == "" {
+		command.Backend = sessionBackend // see the field
+	}
 	return &command, nil
 }
 
-// issueCommand records one attempt at a stage for the given backend, after
-// every check that the previous attempt is over. The record is what a worker
-// on either backend fetches its frozen prompt by, and what every later
-// report is fenced against.
+// issueCommand records one attempt at a stage for the given backend. The
+// record is what a worker on either backend fetches its frozen prompt by,
+// and what every later report is fenced against. It settles a previous Job
+// attempt itself; the caller must already have probed the stage's session
+// pod lock when the previous attempt was a session one, as runStage does.
 func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column string, st stage, work workState, backend string) (*workerCommand, error) {
 	if err := d.requireRepository(repo); err != nil {
 		return nil, err
@@ -155,8 +164,6 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 			return nil, errWorkStarted
 		}
 	}
-	// The old attempt's Job, if it had one, must be gone before anything
-	// replaces it; the session pod's lock was probed by the caller.
 	if old != nil && (old.Phase == "issued" || old.Phase == "running") {
 		if err := d.settleJob(ctx, old); err != nil {
 			return nil, err

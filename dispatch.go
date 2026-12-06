@@ -319,19 +319,15 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	if err != nil {
 		return err
 	}
-	// The stage's session pod may hold this card's previous attempt even when
-	// the card now selects a Job, so its lock is probed whenever the new or
-	// the previous attempt is a session one; a previous Job is settled in
-	// issueCommand. A record an older dispatcher rewrote has no backend and
-	// counts as a session one, the direction that probes rather than skips.
-	probePod := backend == sessionBackend
-	if !probePod {
-		previous, err := d.lastCommand(ctx, c.ID)
-		if err != nil {
-			return err
-		}
-		probePod = previous != nil && previous.Phase != "finished" && previous.Backend != jobBackend
+	previous, err := d.lastCommand(ctx, c.ID)
+	if err != nil {
+		return err
 	}
+	// The stage's session pod is woken and its lock probed whenever this
+	// attempt or an unfinished previous one is a session attempt: the pod may
+	// still hold the previous attempt even when the card now selects a Job.
+	// A previous Job attempt is settled in issueCommand.
+	probePod := backend == sessionBackend || (previous != nil && previous.Phase != "finished" && previous.Backend == sessionBackend)
 	var launch jobLaunch
 	if backend == jobBackend {
 		if launch, err = d.prepareJob(ctx, c.ID); err != nil {

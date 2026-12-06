@@ -21,11 +21,10 @@ metadata:
   namespace: claude-pods
 rules:
   # The Job backend creates one Job per command, named kaneo-<stage>-<command>,
-  # reads it back before replacing the command, and deletes it once it has
-  # finished so its pod is provably gone. Names are per command, so these
-  # cannot be scoped by resourceNames; the dispatcher never names a Job the
-  # CronJobs in this namespace make. No pods access: the Job's foreground
-  # deletion holds the Job until its pod is gone, so the Job is what is watched.
+  # reads it back before replacing the command, and deletes a finished one
+  # (settleJob in job.go says why). Names are per command, so these cannot be
+  # scoped by resourceNames; the dispatcher never names a Job the CronJobs in
+  # this namespace make. No pods access: the Job is what is watched.
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["create", "get", "delete"]

@@ -237,10 +237,9 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 		return blocked("handoff command stage changed")
 	}
 	// The reporting worker must be gone before its card moves: a session
-	// worker releases its lock, a Job worker's Job is settled. A record an
-	// older dispatcher rewrote has no backend and is probed like a session
-	// one; the Job check is cheap enough to run for every command.
-	if command.Backend != jobBackend {
+	// worker releases its lock, a Job worker's Job is settled. The Job check
+	// runs for every command (see workerCommand.Backend).
+	if command.Backend == sessionBackend {
 		busy, err := d.podIsBusy(ctx, st.pod())
 		if err != nil && !apierrors.IsNotFound(err) {
 			return err
@@ -249,9 +248,11 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 			return blocked("waiting for the %s worker to release its lock", command.Stage)
 		}
 	}
-	if err := d.settleJob(ctx, command); errors.Is(err, errWorkStarted) {
+	err := d.settleJob(ctx, command)
+	if errors.Is(err, errWorkStarted) {
 		return blocked("waiting for the reporting worker Job to finish: %v", err)
-	} else if err != nil {
+	}
+	if err != nil {
 		return err
 	}
 	h := command.Handoff

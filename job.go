@@ -124,10 +124,13 @@ func (l jobLaunch) render(command *workerCommand) (*batchv1.Job, error) {
 	if len(containers) != 1 {
 		return nil, fmt.Errorf("worker Job template has %d containers, want the one worker", len(containers))
 	}
-	job.Name = jobName(command)
-	if errs := validation.IsDNS1123Label(job.Name); len(errs) > 0 {
-		return nil, fmt.Errorf("Job name %q: %s", job.Name, strings.Join(errs, "; "))
+	if job.Labels == nil || job.Spec.Template.Labels == nil {
+		return nil, fmt.Errorf("worker Job template lacks labels on the Job or its pod; the log collector selects by them")
 	}
+	job.Name = jobName(command)
+	// The namespaced Jobs client says where the Job lands; the template's
+	// namespace is homelab's, and the dispatcher's is DISPATCH_NS.
+	job.Namespace = ""
 	if job.Annotations == nil {
 		job.Annotations = map[string]string{}
 	}
@@ -151,13 +154,9 @@ func (d *projectDispatcher) launchJob(ctx context.Context, c card, command *work
 		return err
 	}
 	slog.Info("start", "project", d.project, "task", c.name(), "repo", command.Repo, "backend", jobBackend, "job", job.Name)
-	_, err = d.jobs.Create(ctx, job, metav1.CreateOptions{})
-	if apierrors.IsAlreadyExists(err) {
-		// The name is the command's, so what exists is this attempt: a
-		// create whose response was lost, retried. Not a second worker.
-		err = nil
-	}
-	if err != nil {
+	// AlreadyExists is this attempt, not a second worker: the name is the
+	// command's, so what exists is a create whose response was lost, retried.
+	if _, err := d.jobs.Create(ctx, job, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create Job %s: %w", job.Name, err)
 	}
 	slog.Info("launched", "project", d.project, "task", c.name(), "repo", command.Repo, "backend", jobBackend, "job", job.Name, "image", launch.image)

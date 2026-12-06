@@ -96,8 +96,9 @@ recorded on it as `backend`:
   byte-for-byte copy of `claude-pods/worker/job.yaml` in the homelab
   repository, which `tests/worker-job.sh` and `verify-job.sh` there hold to
   its shape; `TestWorkerJobTemplateMatchesHomelab` holds the copy equal when
-  `HOMELAB_CHECKOUT` is set, as CI does. The dispatcher fills in the one
-  attempt the way `run-job.sh` there does: the name
+  `HOMELAB_CHECKOUT` is set, as CI does, and `TestRenderMatchesRunJobScript`
+  holds the dispatcher's filled-in Job equal to `run-job.sh --render`'s. The
+  dispatcher fills in the one attempt the way `run-job.sh` there does: the name
   `kaneo-<stage>-<command id, lowercased>`, the `kaneo/stage`, `kaneo/task`
   and `kaneo/command` labels on Job and pod, the `kaneo/repo` annotation,
   the worker's argv and the image. The image is read from the `claude-task`
@@ -124,13 +125,11 @@ attempt that may still be writing to the task branch, on either backend:
   is left to finish or to be deleted by hand
   (`kubectl delete job <name> -n claude-pods --cascade=foreground`), whatever its age; the
   Job's existence is the lock. One that reached a terminal condition is
-  deleted by the dispatcher with foreground propagation and waited out: the
-  condition is set while the pod may still be inside its 180-second grace,
-  pushing a checkpoint, and under that policy the Job object outlives the
-  pod, so only its absence proves the pod gone. Its log is in Loki by then.
+  deleted by the dispatcher with foreground propagation and waited out
+  until it is gone, because the condition precedes the pod's exit
+  (`settleJob` in `job.go` has the reasoning). Its log is in Loki by then.
   This check runs for every unfinished command, whatever its recorded
-  backend, so a record an older dispatcher rewrote without the field is
-  still safe. A Job that cannot start - a permanent image pull failure -
+  backend. A Job that cannot start - a permanent image pull failure -
   never reaches a terminal condition and holds its card until it is
   inspected and deleted.
 
@@ -146,10 +145,10 @@ and no per-pod repository list vets it. The command's owner-scoped
 repository, its start validation and its merge authorization are the whole
 of its permission.
 
-Records gain an optional `backend` field; older records have none and ran
-on session pods. An older dispatcher reads them as before, and a worker on
-either backend reports to the same endpoint, so the change deploys under
-running work. Nothing moves an active attempt: a deployment, a label change
+Records gain a `backend` field; a record without one, older or rewritten by
+an older dispatcher, is read as a session attempt. An older dispatcher reads
+them as before, and a worker on either backend reports to the same endpoint,
+so the change deploys under running work. Nothing moves an active attempt: a deployment, a label change
 or a new image reaches only the next command.
 
 The first opted-in card is the live check this change has not had: a

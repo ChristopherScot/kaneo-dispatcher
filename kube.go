@@ -90,8 +90,8 @@ func newPodClient(ns string) (podClient, error) {
 		if err != nil {
 			return "", fmt.Errorf("cannot read %s: %w", taskSet, err)
 		}
-		if len(s.Spec.Template.Spec.Containers) == 0 {
-			return "", fmt.Errorf("%s has no containers", taskSet)
+		if n := len(s.Spec.Template.Spec.Containers); n != 1 {
+			return "", fmt.Errorf("%s has %d containers, want the one worker", taskSet, n)
 		}
 		return s.Spec.Template.Spec.Containers[0].Image, nil
 	}
