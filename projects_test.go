@@ -100,7 +100,7 @@ func TestProjectsSharePriorityFIFOAndIgnoreUnlistedBoards(t *testing.T) {
 		if err := json.Unmarshal([]byte(cmd.Prompt.Payload), &payload); err != nil {
 			t.Fatal(err)
 		}
-		if cmd.Project != f.kaneo.tasks[id]["projectId"] || payload.Task.Project != cmd.Project || cmd.Flow != "default" || cmd.FlowVersion != 1 {
+		if cmd.Project != f.kaneo.tasks[id]["projectId"] || payload.Task.Project != cmd.Project || cmd.Flow != "default" || cmd.FlowVersion != currentFlowVersion {
 			t.Fatalf("wrong execution scope: %+v", cmd)
 		}
 		// A second sweep cannot bypass the shared reservation with another board.
@@ -339,7 +339,7 @@ func TestCommandIdentityFailsClosed(t *testing.T) {
 			case "partial identity":
 				copy.Flow = ""
 			case "unknown revision":
-				copy.FlowVersion = 2
+				copy.FlowVersion = currentFlowVersion + 1
 			case "conflicting prompt":
 				copy.Project = "second"
 			}

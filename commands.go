@@ -413,7 +413,7 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 			return err
 		}
 	}
-	if command.Handoff != nil && report.Event == command.Stage+"-dependency" && report.Dependency != nil && command.Handoff.Request == *report.Dependency {
+	if command.Handoff != nil && report.Event == command.Stage+"-dependency" && report.Dependency != nil && command.Handoff.matches(*report.Dependency) {
 		return nil // receipt survived an interrupted acknowledgment
 	}
 	if report.Event != "note" && report.Event != "link" && !strings.HasPrefix(report.Event, command.Stage+"-") {

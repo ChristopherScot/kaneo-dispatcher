@@ -113,7 +113,7 @@ projects compete for the same three stage slots using priority then FIFO.
 Project-sensitive operations use an immutable scope pointing to the shared
 clients, locks and stores. The concrete flow boundary in `flows.go` selects the
 existing routes, required columns, ticket transitions, sequential plan decisions
-and prompt construction. Only `default` revision 1 exists today. Future different
+and prompt construction. The `default` flow issues revision 2 commands and accepts revision 1. Future different
 flows need explicit implementations; incompatible revisions must retain their
 old semantics until outstanding commands finish.
 
@@ -312,9 +312,13 @@ neither claims the day nor moves anything; its `promoted` line, marked
 
 An author, tester or reviewer can report an existing same-project prerequisite from its frozen command. The worker records its task ID and reason in a command-local JSON file. The author publishes any unfinished changes on the original branch before reporting. A failed checkpoint sends the ticket to Needs Human Review.
 
-The dispatcher acknowledges the saved report and waits for the worker to release its pod lock. It then records a Kaneo **blocks** relation, comments on the yielding ticket and returns it to To Do. In a sequential workflow it moves only the prerequisite and its unfinished prerequisite siblings ahead of the parked ticket. An external prerequisite follows its own project's queue. An ordinary human hold or manual task still needs operator action.
+Authors and testers first look for existing CI, disposable environments and verification scripts and try a real acceptance check. When an independent change in the same repository must merge first, they can propose a prerequisite by writing `__propose__` as the task ID, with a title on the first line of the reason and evidence and acceptance criteria below it. The dispatcher reuses a single open ticket with a matching title (ignoring case and whitespace) in the same project and repository. Otherwise it creates a Backlog ticket with the reporting command's repository label. Multiple matches require an explicit ticket ID. A lost create response is reconciled from a command marker on the created card. If creation cannot be confirmed, the dispatcher holds the source with a reason.
+
+The dispatcher acknowledges the saved report and waits for the worker to release its pod lock. It then records a Kaneo **blocks** relation, comments on the yielding ticket and returns it to To Do. In a sequential workflow it moves only the prerequisite and its unfinished prerequisite siblings ahead of the parked ticket. A standalone prerequisite in the same repository goes to To Do after the source is parked. A prerequisite owned by another parent follows that parent's queue. An ordinary human hold or manual task still needs operator action.
 
 The parked ticket can resume when the prerequisite is Done and its default-branch merge has been verified. The author continues on the existing branch and PR, incorporates a same-repository prerequisite into the branch, and preserves the rework budget. An impossible dependency, including an orchestration parent or a dependency cycle, sends the reporting ticket to Needs Human Review with the reason. A human moving the source to a different visit can supersede an outstanding handoff.
+
+New commands use flow revision 2. The dispatcher can drain revision 1 commands. An older dispatcher rejects revision 2 worker reports during a rolling update or rollback. A worker that reaches the older replica can need normal redispatch. Restore a compatible dispatcher to continue any revision 2 work after rollback.
 
 The command receipt in `kaneo-commands` survives dispatcher restarts. A `yielding` command reserves the source ticket while the rest of the queue continues. The parent plan in `kaneo-workflows` records which To Do visits it parked. The usual one-shot move recovery applies when Kaneo's PUT outcome is uncertain.
 

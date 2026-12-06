@@ -16,8 +16,10 @@ type dispatchFlow struct {
 	version int
 }
 
+const currentFlowVersion = 2
+
 func resolveFlow(name string, version int) (dispatchFlow, error) {
-	if name != "default" || version != 1 {
+	if name != "default" || (version < 1 || version > currentFlowVersion) {
 		return dispatchFlow{}, fmt.Errorf("unsupported dispatch flow %q revision %d", name, version)
 	}
 	return dispatchFlow{name: name, version: version}, nil
