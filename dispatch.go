@@ -300,7 +300,10 @@ func (d *dispatcher) detach(r *http.Request, work func(ctx context.Context)) {
 var (
 	errPodBusy     = errors.New("pod busy")
 	errCardChanged = errors.New("card changed before launch")
-	errWorkStarted = errors.New("worker already started this stage")
+	// A worker that recently started, an issued command inside its retry
+	// window, or a Job that is still present: each is one attempt that
+	// nothing may replace yet.
+	errWorkStarted = errors.New("a previous attempt still reserves this stage")
 )
 
 // runStage is one attempt at a card's stage, from either entry path: the

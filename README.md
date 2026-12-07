@@ -34,9 +34,10 @@ step with the column graph written down in
    backend wakes nothing unless the card's previous, unfinished attempt ran
    on a session pod, whose lock must be probed before anything replaces it.
 5. The card is re-read after waking. If its project or column changed, the
-   launch is skipped. The pod's lock file is probed with `flock -n`, the same file the
-   scripts lock. A pod that is already running a stage is left alone and
-   the card stays where it is: moving it again later is the retry.
+   launch is skipped. Whenever step 4 woke the set, the pod's lock file is
+   probed with `flock -n`, the same file the scripts lock. A pod that is
+   already running a stage is left alone and the card stays where it is:
+   moving it again later is the retry.
 6. The command is recorded, with the backend it was issued on, and launched
    there. On the session backend the stage is launched detached through the
    Kubernetes exec API. The dispatcher waits up to 20 seconds for the worker
@@ -148,18 +149,22 @@ of its permission.
 Records gain a `backend` field; a record without one, older or rewritten by
 an older dispatcher, is read as a session attempt. An older dispatcher reads
 them as before, and a worker on either backend reports to the same endpoint,
-so the change deploys under running work. Nothing moves an active attempt: a deployment, a label change
+so the change deploys under running work. A record naming a backend this
+dispatcher does not know, left by a newer one after a rollback, is refused
+like any invalid record: its reports fail and so does every new launch,
+until the dispatcher is rolled forward or the record is archived. Nothing moves an active attempt: a deployment, a label change
 or a new image reaches only the next command.
 
-The first opted-in card is the live check this change has not had: a
-disposable standalone ticket on a scratch repository with `backend:job`,
-moved to To Do, should produce one `kaneo-author-<command>` Job and a
-command record naming it, with the worker's start accepted by the dispatcher.
-Then `kubectl delete pod` on its worker should land a `stash:` checkpoint,
-the command should settle (Job gone) before a replacement is issued, and the
-replacement's worker should resume that SHA. Record the command and attempt
-IDs and the SHA on the card. Verify alongside that a card without the label
-still lands in a session pod.
+To verify a Job-backed launch end to end, use a disposable standalone
+ticket on a scratch repository with `backend:job`, never a child of the
+migration plan. Moved to To Do, it should produce one
+`kaneo-author-<command>` Job and a command record naming it, with the
+worker's start accepted by the dispatcher. Then `kubectl delete pod` on its
+worker should land a `stash:` checkpoint, the command should settle (Job
+gone) before a replacement is issued, and the replacement's worker should
+resume that SHA. Record the command and attempt IDs and the SHA on the
+card. Verify alongside that a card without the label still lands in a
+session pod.
 
 ## Project configuration
 
@@ -551,9 +556,9 @@ stdout on `/dev/null`, so the forward through PID 1 is how its lines reach
 `kubectl logs`; a foreground Job worker already owns the container's stdout
 and is not forwarded twice. Every line carries `task`, `stage`, `command`,
 `backend` (`KANEO_WORKER_BACKEND`: the dispatcher's session-pod launcher,
-`launch.sh`, sets `session`; whatever starts an ephemeral Job must set `job`,
-and until it does the field is empty rather than a plausible wrong value)
-and `host`. Failed Claude attempts are
+`launch.sh`, sets `session`, and its Job template, `worker-job.yaml`, sets
+`job`; a launcher that sets neither leaves the field empty rather than a
+plausible wrong value) and `host`. Failed Claude attempts are
 logged with their attempt identity before any fallback, and the command's
 own failure is logged once more when the last attempt fails. Claude lines add `attempt` (`probe`,
 `work`, `personal` or `login`), `account` and `model`.

@@ -40,10 +40,9 @@ type workerCommand struct {
 	// "session" for a session pod. Records from before the field existed,
 	// and records an older dispatcher rewrote during a rollout, carry none in
 	// the store; readCommand reads those as session attempts, the direction
-	// that probes a pod rather than skipping it, so a loaded record always
-	// names its backend. settleJob runs for every unfinished command
-	// regardless, so a Job attempt an older dispatcher relabelled this way
-	// is still settled before it is replaced.
+	// that probes a pod rather than skipping it (settleJob says why that is
+	// safe for a Job attempt too), so a loaded record always names its
+	// backend.
 	Backend   string    `json:"backend,omitempty"`
 	Stage     string    `json:"stage"`
 	Phase     string    `json:"phase"`
@@ -121,8 +120,12 @@ func readCommand(cm *corev1.ConfigMap, id string) (*workerCommand, error) {
 		command.Backend = sessionBackend // see the field
 	case sessionBackend, jobBackend:
 	default:
-		// Written by a dispatcher newer than this one; nothing here knows how
-		// to settle such an attempt, so nothing here may replace it.
+		// Written by a dispatcher newer than this one. Nothing here knows how
+		// to settle such an attempt, so nothing here may replace it: the
+		// record is refused like any invalid one, which fails its reports
+		// and, through stageAvailable's scan of every record, every new
+		// launch, until the dispatcher is rolled forward or the record
+		// archived.
 		return nil, fmt.Errorf("invalid command for %s: unknown backend %q", id, command.Backend)
 	}
 	return &command, nil

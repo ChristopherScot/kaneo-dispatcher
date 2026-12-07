@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -38,6 +39,11 @@ const (
 	// argocd-image-updater writes the digest there, and the dispatcher
 	// reads it and nothing else: the set is never scaled or exec'd into.
 	taskSet = "claude-task"
+
+	// apiTimeout bounds each Job backend call to the API server, as
+	// loadStateMap bounds the ConfigMap reads: the sweep holds its lock
+	// through these, and the detached request context has no deadline.
+	apiTimeout = 30 * time.Second
 )
 
 // workerJobTemplate is claude-pods/worker/job.yaml from the homelab
@@ -95,10 +101,15 @@ func jobName(command *workerCommand) string {
 type jobLaunch struct {
 	task  string
 	image string
-	job   *batchv1.Job // the parsed template, filled in by render
+	job   *batchv1.Job // the parsed template; render fills a copy
 }
 
+// prepareJob gathers and checks everything a Job for the task needs before
+// its command is issued: the pinned image, the task as a label value, and
+// the template. See jobLaunch.
 func (d *dispatcher) prepareJob(ctx context.Context, task string) (jobLaunch, error) {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
 	image, err := d.workerImage(ctx)
 	if err != nil {
 		return jobLaunch{}, fmt.Errorf("worker image: %w", err)
@@ -140,7 +151,7 @@ func parseWorkerJob() (*batchv1.Job, error) {
 // does: the name, the stage/task/command labels on Job and pod alike, the
 // repository annotation, the pinned image and the worker's argv.
 func (l jobLaunch) render(command *workerCommand) *batchv1.Job {
-	job := l.job
+	job := l.job.DeepCopy()
 	job.Name = jobName(command)
 	// The namespaced Jobs client says where the Job lands; the template's
 	// namespace is homelab's, and the dispatcher's is DISPATCH_NS.
@@ -166,6 +177,8 @@ func (l jobLaunch) render(command *workerCommand) *batchv1.Job {
 func (d *projectDispatcher) launchJob(ctx context.Context, c card, command *workerCommand, launch jobLaunch) error {
 	job := launch.render(command)
 	slog.Info("start", "project", d.project, "task", c.name(), "repo", command.Repo, "backend", jobBackend, "job", job.Name)
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
 	// AlreadyExists is this attempt, not a second worker: the name is the
 	// command's, so what exists is a create whose response was lost, retried.
 	if _, err := d.jobs.Create(ctx, job, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -178,10 +191,15 @@ func (d *projectDispatcher) launchJob(ctx context.Context, c card, command *work
 // settleJob is the Job backend's answer to the session pod's lock probe:
 // may anything from this command's attempt still write to the task branch?
 // Only a Job that is gone says no, and that is the one state accepted here;
-// any other returns errWorkStarted. A finished Job is deleted on the way. A
-// session command has no Job and costs one NotFound, so the check is safe
-// on any unfinished command (see workerCommand.Backend).
+// any other returns errWorkStarted. A finished Job is deleted on the way.
+//
+// A session command has no Job and costs one NotFound, so the check is safe
+// on any unfinished command whatever its recorded backend, which is what
+// keeps a Job attempt safe after an older dispatcher rewrote its record
+// without the field (see workerCommand.Backend).
 func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) error {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
 	name := jobName(command)
 	job, err := d.jobs.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -191,9 +209,10 @@ func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) erro
 		return fmt.Errorf("check worker Job %s: %w", name, err)
 	}
 	// A running Job is left to finish or to be deleted by hand, as a held
-	// session lock is.
+	// session lock is. Its worker may not have started: a pod that cannot
+	// pull its image holds its card the same way until it is inspected.
 	if !jobFinished(job) {
-		return fmt.Errorf("worker Job %s is active: %w", name, errWorkStarted)
+		return fmt.Errorf("%w: worker Job %s is active", errWorkStarted, name)
 	}
 	// The terminal condition arrives while the pod may still be in the
 	// 180-second grace that pushes a checkpoint. Under foreground propagation
@@ -207,7 +226,7 @@ func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) erro
 		}
 		slog.Info("settling finished worker Job", "job", name, "command", command.ID)
 	}
-	return fmt.Errorf("worker Job %s is settling: %w", name, errWorkStarted)
+	return fmt.Errorf("%w: worker Job %s is settling", errWorkStarted, name)
 }
 
 // jobFinished is a terminal Job condition. It says the controller is done

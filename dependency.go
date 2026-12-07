@@ -238,7 +238,7 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 	}
 	// The reporting worker must be gone before its card moves: a session
 	// worker releases its lock, a Job worker's Job is settled. The Job check
-	// runs for every command (see workerCommand.Backend).
+	// runs for every command (settleJob says why).
 	if command.Backend == sessionBackend {
 		busy, err := d.podIsBusy(ctx, st.pod())
 		if err != nil && !apierrors.IsNotFound(err) {

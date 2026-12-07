@@ -99,7 +99,8 @@ func newPodClient(ns string) (podClient, error) {
 }
 
 // podClient is everything the dispatcher reaches in the cluster: the
-// session pods, the worker Jobs, and the runtime ConfigMaps beside them.
+// session pods, the task set's image, the worker Jobs, and the runtime
+// ConfigMaps beside them.
 type podClient struct {
 	exec  execer
 	wake  waker
