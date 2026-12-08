@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 const verificationWorkflow = ".github/workflows/verify-worker-job.yml"
@@ -35,7 +37,12 @@ type verification struct {
 }
 
 func criteriaHash(task promptTask) string {
-	raw, _ := json.Marshal([]any{task.Title, task.Description})
+	var description any = task.Description
+	var markdown *string
+	if json.Unmarshal(task.Description, &markdown) == nil && markdown != nil {
+		description = strings.TrimSpace(*markdown)
+	}
+	raw, _ := json.Marshal([]any{task.Title, description})
 	return digest(string(raw))
 }
 func (v verification) matches(p promptPayload) bool {
@@ -69,6 +76,8 @@ func (d *dispatcher) needsWorkerEvidence(ctx context.Context, p promptPayload) (
 	}
 	return false, fmt.Errorf("PR file list exceeds GitHub pagination limit")
 }
+
+var errCriteriaChanged = errors.New("Ticket criteria changed. Returning to In Review for a fresh test.")
 
 type evidenceHold string
 
@@ -240,11 +249,15 @@ func (d *projectDispatcher) bindVerification(ctx context.Context, cmd, old *work
 		return evidenceHold("The pending base update has no passing test receipt. Return the card to In Review to test its current head.")
 	}
 	if cmd.Stage == "merge" && old != nil && old.Verification != nil {
-		if !old.Verification.matches(p) {
-			return evidenceHold("The ticket criteria, PR or tested revision changed. Return the card to In Review to test the current contract.")
+		tested := old.Verification
+		if tested.Repo != v.Repo || tested.PR != v.PR || tested.Head != v.Head {
+			return evidenceHold("The PR or tested revision changed. Return the card to In Review to test the current contract.")
 		}
 		if old.Stage == "test" && old.Outcome != "test-succeeded" {
 			return evidenceHold("The preceding test did not pass. Return the card to In Review.")
+		}
+		if tested.Criteria != v.Criteria {
+			return errCriteriaChanged
 		}
 		// Preserve the test's exact artifact, even if a job was rerun afterwards.
 		v = old.Verification
@@ -294,6 +307,43 @@ func appendContract(prompt *commandPrompt, extra string) error {
 	prompt.TemplateDigest = digest(prompt.TemplateDigest + extra)
 	return nil
 }
+
+// Panel verdicts may arrive as a rework note followed by a failed outcome.
+// Check the note too, before it can count against the author's budget.
+func (cmd *workerCommand) checksReviewCriteria(report workerReport) bool {
+	if cmd.Stage != "merge" || cmd.Phase != "running" || cmd.Verification == nil {
+		return false
+	}
+	switch report.Event {
+	case "merge-authorize":
+		return true
+	case "merge-failed", "merge-blocked", "merge-dependency":
+		return cmd.MergePR == 0 && cmd.Change == nil
+	case "note":
+		return report.NoteKind == "rework" && cmd.MergePR == 0 && cmd.Change == nil
+	default:
+		return false
+	}
+}
+
+// A stale test result cannot authorize a merge. Finish the command through
+// the usual guarded move so a retry cannot act on its old authorization.
+func (d *projectDispatcher) retestCriteria(ctx context.Context, cm *corev1.ConfigMap, cmd *workerCommand, task string) error {
+	if cmd.MergePR != 0 {
+		return blocked("merge already authorized; reconcile its outcome")
+	}
+	_, generation := d.kaneoLimit.state()
+	note := errCriteriaChanged.Error() + " (ticket visit " + cmd.Visit.UTC().Format(time.RFC3339Nano) + ")"
+	if err := d.verificationNote(ctx, task, note, false); err != nil {
+		return err
+	}
+	report := workerReport{Task: task, Command: cmd.ID, Event: "criteria-changed"}
+	if err := d.transitionReport(ctx, cm, cmd, report, "redirect", generation, nil); err != nil {
+		return err
+	}
+	return blocked("%s", errCriteriaChanged)
+}
+
 func (d *projectDispatcher) holdVerification(ctx context.Context, id, column string, work workState, stage, reason string) error {
 	note := "Verification held: " + reason + " (ticket visit " + work.enteredAt.UTC().Format(time.RFC3339Nano) + ")"
 	if err := d.verificationNote(ctx, id, note, false); err != nil {

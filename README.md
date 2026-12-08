@@ -778,7 +778,10 @@ the test command includes the `worker-job-evidence` artifact from the
 repository's Verify worker Job PR workflow. The dispatcher checks the repo, PR,
 head, workflow path and verifier source, artifact identity, digest and named
 results. The reviewer receives the test's frozen receipt and can inspect its
-Actions link. A changed head or ticket title/description requires a fresh test.
+Actions link. If the ticket title or description changes after a passing test, the dispatcher
+returns the card to In Review for a fresh test without charging author rework.
+A signed operator decision remains bound to its approved scope. A changed PR
+head also requires fresh verification.
 Missing or unusable evidence holds the ticket with an explanation; a verified
 failing required check cannot authorize a merge. Changes to the verifier itself
 need independent review. Reading private workflow artifacts requires Actions

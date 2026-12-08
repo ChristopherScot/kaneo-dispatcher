@@ -38,6 +38,7 @@ func newTicketFSM(initial string) *fsm.FSM {
 		{Name: "test-succeeded", Src: []string{"in-review"}, Dst: "mergeable"},
 		{Name: "test-failed", Src: []string{"in-review"}, Dst: "to-do"},
 		{Name: "test-blocked", Src: []string{"in-review"}, Dst: "needs-human-review"},
+		{Name: "criteria-changed", Src: []string{"mergeable"}, Dst: "in-review"},
 		{Name: "merge-started", Src: []string{"mergeable"}, Dst: "mergeable"},
 		{Name: "merge-succeeded", Src: []string{"mergeable"}, Dst: "done"},
 		{Name: "merge-failed", Src: []string{"mergeable"}, Dst: "to-do"},
