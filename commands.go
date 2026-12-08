@@ -192,6 +192,9 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 		if err = d.bindChange(ctx, command, old, cm, work); err == nil {
 			err = d.bindVerification(ctx, command, old)
 		}
+		if errors.Is(err, errCriteriaChanged) {
+			return nil, d.retestCriteria(ctx, cm, command, id)
+		}
 		if err != nil {
 			var hold evidenceHold
 			if errors.As(err, &hold) {
@@ -413,6 +416,9 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 			return err
 		}
 	}
+	if command.Outcome == "criteria-changed" {
+		return blocked("review superseded by a criteria change")
+	}
 	if command.Handoff != nil && report.Event == command.Stage+"-dependency" && report.Dependency != nil && command.Handoff.matches(*report.Dependency) {
 		return nil // receipt survived an interrupted acknowledgment
 	}
@@ -452,6 +458,18 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	if _, current := d.kaneoLimit.state(); current != generation {
 		return errKaneoObservationChanged
 	}
+	if command.checksReviewCriteria(report) {
+		var current promptTask
+		if err := d.kaneo(ctx, "/task/"+url.PathEscape(report.Task), &current); err != nil {
+			return err
+		}
+		if command.Verification.Criteria != criteriaHash(current) {
+			if command.Change != nil {
+				return d.refuseVerdict(ctx, command, report, "Ticket criteria changed outside the signed operator decision. Request a new decision.", false)
+			}
+			return d.retestCriteria(ctx, cm, command, report.Task)
+		}
+	}
 	if report.Event == command.Stage+"-dependency" {
 		return d.acceptDependency(ctx, cm, command, report)
 	}
@@ -468,16 +486,9 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 		return d.workerArtifact(ctx, report)
 	case "merge-authorize", "merge-authorize-revert":
 		if report.Event == "merge-authorize" && command.Verification != nil {
-			var current promptTask
-			if err := d.kaneo(ctx, "/task/"+url.PathEscape(report.Task), &current); err != nil {
-				return err
-			}
 			v := command.Verification
 			if v.Repo != command.Repo || v.PR != report.PR || v.Head != report.SHA {
 				return d.refuseVerdict(ctx, command, report, "Reported PR or head differs from the tested revision. Return to In Review.", false)
-			}
-			if v.Criteria != criteriaHash(current) {
-				return d.refuseVerdict(ctx, command, report, "Ticket criteria changed during review. Return to In Review to test the revised scope.", false)
 			}
 		}
 		if report.Event == "merge-authorize" && command.Change != nil {
@@ -581,7 +592,12 @@ func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.Con
 	if _, current := d.kaneoLimit.state(); current != generation {
 		return errKaneoObservationChanged
 	}
-	previous := *command
+	// A pre-launch redirect can replace a previous finished tester. Restore
+	// the actual stored command if the board write was never attempted.
+	previous, err := readCommand(cm, report.Task)
+	if err != nil {
+		return err
+	}
 	command.Phase = phase
 	if err := d.saveCommandRecord(ctx, cm, report.Task, command); err != nil {
 		return err
@@ -589,7 +605,7 @@ func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.Con
 	changed, err := d.applyMove(ctx, prepared, false)
 	if err != nil {
 		if !prepared.attempted {
-			if restoreErr := d.saveCommandRecord(ctx, cm, report.Task, &previous); restoreErr != nil {
+			if restoreErr := d.saveCommandRecord(ctx, cm, report.Task, previous); restoreErr != nil {
 				return errors.Join(err, restoreErr)
 			}
 		}

@@ -93,21 +93,50 @@ func TestFreezeWorkerEvidenceAcrossReview(t *testing.T) {
 		t.Fatal("review lost the verified CI result")
 	}
 	p.Task.Description = json.RawMessage(`"different scope"`)
-	var hold evidenceHold
-	if err := f.d.bindVerification(ctx, command("merge"), test); !errors.As(err, &hold) {
+	if err := f.d.bindVerification(ctx, command("merge"), test); !errors.Is(err, errCriteriaChanged) {
 		t.Fatalf("accepted changed criteria: %v", err)
 	}
+	var hold evidenceHold
 	changedVerifier = true
 	if err := f.d.bindVerification(ctx, command("test"), nil); !errors.As(err, &hold) {
 		t.Fatalf("trusted PR-modified verifier: %v", err)
 	}
 }
 
+func TestChangedCriteriaRetestBeforePanel(t *testing.T) {
+	f := newFixture(t)
+	f.stale("in-review")
+	ctx := t.Context()
+	test := commandFor(t, f, "in-review")
+	for _, event := range []string{"test-started", "test-succeeded"} {
+		if err := f.d.acceptReport(ctx, workerReport{Task: "t1", Command: test.ID, PromptDigest: test.Prompt.Digest, Event: event}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.kaneo.tasks["t1"]["description"] = "Updated acceptance criteria"
+	stage, _ := sweeps("mergeable")
+	work, err := f.d.taskWork(ctx, "t1", stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd, err := f.d.issueCommand(ctx, "t1", test.Repo, "mergeable", stage, work); cmd != nil || err == nil {
+		t.Fatalf("issued stale review: %v, %v", cmd, err)
+	}
+	if got := f.kaneo.tasks["t1"]["status"]; got != "in-review" {
+		t.Fatalf("card moved to %v", got)
+	}
+	next := commandFor(t, f, "in-review")
+	payload := reviewPayload(t, next.Prompt)
+	if next.Stage != "test" || payload.Reworks != 0 || string(payload.Task.Description) != `"Updated acceptance criteria"` {
+		t.Fatal("expected a fresh test of the updated criteria without author rework")
+	}
+}
+
 func TestVerifierRefusalTerminatesRunningCommand(t *testing.T) {
-	for _, scenario := range []string{"test", "merge", "changed-head"} {
+	for _, scenario := range []string{"test", "merge", "changed-head", "rework-note", "blocked-review", "failed-review", "stale-dependency"} {
 		t.Run(scenario, func(t *testing.T) {
 			stage := scenario
-			if stage == "changed-head" {
+			if stage != "test" {
 				stage = "merge"
 			}
 			f := newFixture(t)
@@ -140,7 +169,18 @@ func TestVerifierRefusalTerminatesRunningCommand(t *testing.T) {
 			} else if scenario == "changed-head" {
 				f.github.prs["TestOwner:fix/t1"] = openPR("new-head")
 			} else {
+				want = "in-review"
 				f.kaneo.tasks["t1"]["description"] = "changed while review was running"
+				switch scenario {
+				case "rework-note":
+					report.Event, report.NoteKind, report.Message = "note", "rework", "Stale panel finding"
+				case "blocked-review":
+					report.Event = "merge-blocked"
+				case "stale-dependency":
+					report.Event = "merge-dependency"
+				case "failed-review":
+					report.Event = "merge-failed"
+				}
 			}
 			if err := f.d.acceptReport(t.Context(), report); err == nil {
 				t.Fatal("unsafe success acknowledged")
@@ -152,6 +192,15 @@ func TestVerifierRefusalTerminatesRunningCommand(t *testing.T) {
 			cmd, err = readCommand(cm, "t1")
 			if err != nil {
 				t.Fatal(err)
+			}
+			if want == "in-review" {
+				if err := f.d.acceptReport(t.Context(), workerReport{Task: "t1", Command: cmd.ID, Event: "note", NoteKind: "rework", Message: "late finding"}); err == nil {
+					t.Fatal("superseded panel charged author rework")
+				}
+				next := commandFor(t, f, want)
+				if reviewPayload(t, next.Prompt).Reworks != 0 {
+					t.Fatal("stale panel decision charged author rework")
+				}
 			}
 			if cmd.Phase != "finished" || f.kaneo.tasks["t1"]["status"] != want || len(f.kaneo.artifacts) == 0 {
 				t.Fatalf("refused success without terminal outcome: phase=%s column=%v", cmd.Phase, f.kaneo.tasks["t1"]["status"])

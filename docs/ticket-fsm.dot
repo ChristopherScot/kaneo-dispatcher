@@ -18,6 +18,7 @@ digraph fsm {
     "in-review" -> "mergeable" [ label = "test-succeeded" ];
     "mergeable" -> "needs-human-review" [ label = "base-sync-held" ];
     "mergeable" -> "to-do" [ label = "base-sync-needed" ];
+    "mergeable" -> "in-review" [ label = "criteria-changed" ];
     "mergeable" -> "needs-human-review" [ label = "merge-blocked" ];
     "mergeable" -> "to-do" [ label = "merge-dependency" ];
     "mergeable" -> "to-do" [ label = "merge-failed" ];
