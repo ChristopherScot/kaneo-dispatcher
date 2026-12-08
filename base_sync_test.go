@@ -19,7 +19,7 @@ func TestBaseRepairAndRetest(t *testing.T) {
 	f.saveRecord(moveKey("t1"), &workflowMove{Task: "t1", From: "in-review", To: "to-do", Visit: work.enteredAt})
 	issue := func() {
 		t.Helper()
-		if _, err := f.d.issueCommand(t.Context(), "t1", "TestOwner/testrepo", "in-review", routes["in-review"], work); err == nil {
+		if _, err := f.d.issueCommand(t.Context(), "t1", "TestOwner/testrepo", "in-review", routes["in-review"], work, sessionBackend); err == nil {
 			t.Fatal("stale head issued to tester")
 		}
 	}
@@ -112,7 +112,7 @@ func TestPendingRepairRefreshesBranch(t *testing.T) {
 			f.saveRecord(moveKey("t1"), &workflowMove{Task: "t1", From: column, To: "to-do", Visit: work.enteredAt})
 			f.github.behind = 1
 			issue := func() (*workerCommand, error) {
-				return f.d.issueCommand(t.Context(), "t1", previous.Repo, column, routes[column], work)
+				return f.d.issueCommand(t.Context(), "t1", previous.Repo, column, routes[column], work, sessionBackend)
 			}
 			if _, err := issue(); err == nil {
 				t.Fatal("expected deferred move")
@@ -144,7 +144,7 @@ func TestBaseRepairBudgetIsIndependentOfDefectBudget(t *testing.T) {
 	}
 	previous := &workerCommand{ID: "previous", Repo: "TestOwner/testrepo", Project: "proj", Flow: "default", FlowVersion: 1, Column: "in-review", Visit: work.enteredAt, Phase: "finished", Outcome: "author-succeeded", Stage: "author", BaseSync: &baseSync{PR: 1, Head: "previous-head", Attempts: 2}}
 	f.saveRecord("t1", previous)
-	_, err = f.d.issueCommand(t.Context(), "t1", previous.Repo, "in-review", routes["in-review"], work)
+	_, err = f.d.issueCommand(t.Context(), "t1", previous.Repo, "in-review", routes["in-review"], work, sessionBackend)
 	if err == nil || !strings.Contains(err.Error(), "Two automatic base updates") || f.kaneo.tasks["t1"]["status"] != "needs-human-review" {
 		t.Fatalf("repair limit not honored: %v", err)
 	}

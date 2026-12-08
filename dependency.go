@@ -236,23 +236,26 @@ func (d *projectDispatcher) finishDependency(ctx context.Context, id string, com
 	if !ok || st.name() != command.Stage {
 		return blocked("handoff command stage changed")
 	}
-	busy, err := d.podIsBusy(ctx, st.pod())
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	if busy {
-		return blocked("waiting for the %s worker to release its lock", command.Stage)
-	}
-	h := command.Handoff
-	if h.ProposalTitle != "" {
-		active, err := d.commandJobActive(ctx, command)
-		if err != nil {
+	// The reporting worker must be gone before its card moves: a session
+	// worker releases its lock, a Job worker's Job is settled. The Job check
+	// runs for every command (settleJob says why).
+	if command.Backend == sessionBackend {
+		busy, err := d.podIsBusy(ctx, st.pod())
+		if err != nil && !apierrors.IsNotFound(err) {
 			return err
 		}
-		if active {
-			return blocked("waiting for the reporting worker Job to finish")
+		if busy {
+			return blocked("waiting for the %s worker to release its lock", command.Stage)
 		}
 	}
+	err := d.settleJob(ctx, command)
+	if errors.Is(err, errWorkStarted) {
+		return blocked("waiting for the reporting worker: %v", err)
+	}
+	if err != nil {
+		return err
+	}
+	h := command.Handoff
 	event := command.Stage + "-dependency"
 	if h.Hold != "" {
 		event = command.Stage + "-blocked"

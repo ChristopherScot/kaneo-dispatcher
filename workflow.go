@@ -159,21 +159,8 @@ func (d *projectDispatcher) workflowTask(ctx context.Context, id string) (workfl
 }
 
 func (d *dispatcher) manualTask(ctx context.Context, id string) (bool, error) {
-	var labels []struct {
-		Name string `json:"name"`
-	}
-	if err := d.kaneo(ctx, "/label/task/"+url.PathEscape(id), &labels); err != nil {
-		return false, err
-	}
-	if labels == nil {
-		return false, fmt.Errorf("task labels for %s are not an array", id)
-	}
-	for _, label := range labels {
-		if label.Name == manualLabel {
-			return true, nil
-		}
-	}
-	return false, nil
+	labels, err := d.taskLabels(ctx, id)
+	return slices.Contains(labels, manualLabel), err
 }
 
 func (d *projectDispatcher) completedWork(ctx context.Context, id string) (bool, error) {

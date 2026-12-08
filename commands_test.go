@@ -26,7 +26,7 @@ func commandFor(t *testing.T, f *fixture, column string) *workerCommand {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command, err := f.d.issueCommand(t.Context(), "t1", "TestOwner/testrepo", column, st, work)
+	command, err := f.d.issueCommand(t.Context(), "t1", "TestOwner/testrepo", column, st, work, sessionBackend)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,11 @@ func TestCommandLifecycleAndStaleReports(t *testing.T) {
 	}
 }
 
-func TestStaleWorkerJobReservesCommand(t *testing.T) {
+// A stale command whose Job still exists is not replaced: an active Job is
+// left to run, and a finished one is deleted and waited out, because its
+// condition arrives while the pod may still be pushing a checkpoint. The
+// replacement is issued only once the Job is gone.
+func TestStaleWorkerJobReservesCommandUntilItsJobIsGone(t *testing.T) {
 	f := newFixture(t)
 	f.stale("to-do")
 	old := commandFor(t, f, "to-do")
@@ -131,20 +135,36 @@ func TestStaleWorkerJobReservesCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.holdJobDeletes()
 	work, err := f.d.taskWork(t.Context(), "t1", routes[authorColumn])
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = f.d.issueCommand(t.Context(), "t1", old.Repo, "to-do", routes[authorColumn], work)
-	if !errors.Is(err, errWorkStarted) {
+	issue := func() error {
+		_, err := f.d.issueCommand(t.Context(), "t1", old.Repo, "to-do", routes[authorColumn], work, sessionBackend)
+		return err
+	}
+	if err := issue(); !errors.Is(err, errWorkStarted) {
 		t.Fatalf("replaced active Job: %v", err)
+	}
+	if n := f.jobDeletes(); n != 0 {
+		t.Fatalf("an active Job was deleted %d times", n)
 	}
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
 	if _, err := f.d.jobs.UpdateStatus(t.Context(), job, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	for pass := range 2 {
+		if err := issue(); !errors.Is(err, errWorkStarted) {
+			t.Fatalf("pass %d replaced a settling Job: %v", pass, err)
+		}
+	}
+	if n := f.jobDeletes(); n != 1 {
+		t.Fatalf("the finished Job was deleted %d times, want once with foreground propagation", n)
+	}
+	f.finishJobDelete("kaneo-author-old")
 	if next := commandFor(t, f, "to-do"); next.ID == old.ID {
-		t.Fatal("failed Job still owns command")
+		t.Fatal("gone Job still owns command")
 	}
 }
 
@@ -159,7 +179,7 @@ func TestCommandIssuanceHasOneWinner(t *testing.T) {
 	results := make(chan error, 8)
 	for range cap(results) {
 		wg.Go(func() {
-			_, err := f.d.issueCommand(context.Background(), "t1", "TestOwner/testrepo", "to-do", routes[authorColumn], work)
+			_, err := f.d.issueCommand(context.Background(), "t1", "TestOwner/testrepo", "to-do", routes[authorColumn], work, sessionBackend)
 			results <- err
 		})
 	}

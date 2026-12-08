@@ -220,7 +220,7 @@ func TestOversizedReviewerAssignmentsCannotIssueCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := scope.issueCommand(t.Context(), "t1", "TestOwner/testrepo", "mergeable", routes["mergeable"], work); err == nil || !strings.Contains(err.Error(), "exceed") {
+	if _, err := scope.issueCommand(t.Context(), "t1", "TestOwner/testrepo", "mergeable", routes["mergeable"], work, sessionBackend); err == nil || !strings.Contains(err.Error(), "exceed") {
 		t.Fatalf("oversized assignment: %v", err)
 	}
 	cm, err := scope.commandStore(t.Context())

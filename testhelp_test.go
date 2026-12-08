@@ -365,14 +365,22 @@ func (l *lockedBuffer) String() string {
 	return l.b.String()
 }
 
+// testImage is what the fake task StatefulSet pins: a digest, as the
+// updater writes it, so a Job launch is not refused for a mutable tag.
+const testImage = "ghcr.io/test/claude-task:latest@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// testNamespace is where the fake cluster's Jobs client is scoped.
+const testNamespace = "claude-pods"
+
 // fixture is a dispatcher wired to the fakes above.
 type fixture struct {
-	t      *testing.T
-	d      *projectDispatcher
-	kaneo  *stubKaneo
-	github *stubGitHub
-	pods   *recorder
-	log    *lockedBuffer
+	t       *testing.T
+	d       *projectDispatcher
+	kaneo   *stubKaneo
+	github  *stubGitHub
+	pods    *recorder
+	cluster *fake.Clientset // worker Jobs; reactors fake what the controller would do
+	log     *lockedBuffer
 }
 
 // newFixture builds one. Tests using it must not call t.Parallel(): the
@@ -381,11 +389,12 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	f := &fixture{
-		t:      t,
-		kaneo:  &stubKaneo{tasks: map[string]map[string]any{}, labels: map[string][]string{}, activity: map[string][]map[string]string{}},
-		github: &stubGitHub{prs: map[string][]map[string]any{}},
-		pods:   &recorder{},
-		log:    &lockedBuffer{},
+		t:       t,
+		kaneo:   &stubKaneo{tasks: map[string]map[string]any{}, labels: map[string][]string{}, activity: map[string][]map[string]string{}},
+		github:  &stubGitHub{prs: map[string][]map[string]any{}},
+		pods:    &recorder{},
+		cluster: fake.NewSimpleClientset(),
+		log:     &lockedBuffer{},
 	}
 	ks := httptest.NewServer(f.kaneo)
 	gs := httptest.NewServer(f.github)
@@ -403,7 +412,8 @@ func newFixture(t *testing.T) *fixture {
 	shared := &dispatcher{
 		reviewProfiles: profiles,
 		stateMaps:      workflowStore(t),
-		jobs:           fake.NewSimpleClientset().BatchV1().Jobs("claude-pods"),
+		jobs:           f.cluster.BatchV1().Jobs(testNamespace),
+		workerImage:    func(context.Context) (string, error) { return testImage, nil },
 		owner:          "TestOwner",
 		branchPrefix:   "fix/",
 		projects:       []projectConfig{{ID: "proj", Flow: "default"}},

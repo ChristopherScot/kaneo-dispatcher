@@ -1,5 +1,5 @@
-# Only what the dispatcher needs: wake the session StatefulSet, and exec
-# one command in a session pod.
+# Only what the dispatcher needs: wake the session StatefulSet and exec
+# one command in a session pod, or run one command as a worker Job.
 #
 # Hand-written because homelabctl generates no RBAC, and listed under
 # manifests: in config.yaml so render copies it beside the generated
@@ -20,10 +20,14 @@ metadata:
   name: kaneo-dispatcher
   namespace: claude-pods
 rules:
-  # Recovery reads the previous command's exact Job before replacing it.
+  # The Job backend creates one Job per command, named kaneo-<stage>-<command>,
+  # reads it back before replacing the command, and deletes a finished one
+  # (settleJob in job.go says why). Names are per command, so these cannot be
+  # scoped by resourceNames; the dispatcher never names a Job the CronJobs in
+  # this namespace make. No pods access: the Job is what is watched.
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["get"]
+    verbs: ["create", "get", "delete"]
   # Runtime state is not an Argo-managed manifest. Create cannot be name-scoped
   # by Kubernetes RBAC; subsequent reads and updates are limited to these runtime maps.
   - apiGroups: [""]
@@ -36,9 +40,12 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]
+  # claude-session is read while waking it. claude-task is read for the image
+  # digest argocd-image-updater pins on it, which is what a worker Job runs;
+  # it is never scaled from here.
   - apiGroups: ["apps"]
     resources: ["statefulsets"]
-    resourceNames: ["claude-session"]
+    resourceNames: ["claude-session", "claude-task"]
     verbs: ["get"]
   - apiGroups: ["apps"]
     resources: ["statefulsets/scale"]
