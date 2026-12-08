@@ -13,6 +13,23 @@ import (
 	"testing"
 )
 
+func TestCriteriaHashTrimsOnlyMarkdownEdges(t *testing.T) {
+	hash := func(description string) string {
+		raw, err := json.Marshal(description)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return criteriaHash(promptTask{Title: "Ticket", Description: raw})
+	}
+	const criteria = "Acceptance criteria:\n- Pass"
+	if hash("\t"+criteria+"\r\n") != hash(criteria) {
+		t.Fatal("outer whitespace changed the criteria hash")
+	}
+	if hash("Acceptance criteria:\n\n- Pass") == hash(criteria) {
+		t.Fatal("an internal blank line must change the criteria hash")
+	}
+}
+
 func TestFreezeWorkerEvidenceAcrossReview(t *testing.T) {
 	f := newFixture(t)
 	p := promptPayload{Repo: "ChristopherScot/homelab", PR: 243, HeadSHA: "head", BaseSHA: "base", Task: promptTask{Title: "Verify worker access", Description: json.RawMessage(`"read only"`)}}

@@ -35,7 +35,12 @@ type verification struct {
 }
 
 func criteriaHash(task promptTask) string {
-	raw, _ := json.Marshal([]any{task.Title, task.Description})
+	var description any = task.Description
+	var markdown *string
+	if json.Unmarshal(task.Description, &markdown) == nil && markdown != nil {
+		description = strings.TrimSpace(*markdown)
+	}
+	raw, _ := json.Marshal([]any{task.Title, description})
 	return digest(string(raw))
 }
 func (v verification) matches(p promptPayload) bool {
