@@ -203,14 +203,15 @@ func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep
 // this sweep exists for.
 func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c card, dryRun bool, b board, queue *[]queuedCard) (cardResult, error) {
 	// One planning pass per card: its labels, relations and history are read
-	// once here. A board write or launch re-reads what it depends on.
+	// once here. What a board write re-reads is stated at workflowParent;
+	// a launch gates again from a new pass in runStage.
 	read := d.readWorkflow()
 	children, isParent, err := read.parentChildren(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
 	}
 	if isParent {
-		return d.workflowParent(ctx, read, c.ID, children, dryRun)
+		return read.workflowParent(ctx, c.ID, children, dryRun)
 	}
 	manual, err := read.manualTask(ctx, c.ID)
 	if err != nil {
@@ -362,9 +363,9 @@ func (w workState) clock(c card) (time.Time, error) {
 	return at, nil
 }
 
-// taskActivity is one entry of a card's Kaneo activity feed, as the column
+// activityEntry is one entry of a card's Kaneo activity feed, as the column
 // visit and stage start reads see it.
-type taskActivity struct {
+type activityEntry struct {
 	Type      string `json:"type"`
 	CreatedAt string `json:"createdAt"`
 	Content   string `json:"content"`
@@ -377,8 +378,8 @@ type taskActivity struct {
 // taskActivity is the one read behind taskWork and cardHistory. A pass
 // (workflowRead) keeps its own copy of this read, so a fold added here needs
 // a twin there or pass callers silently get the dispatcher's fresh read.
-func (d *dispatcher) taskActivity(ctx context.Context, id string) ([]taskActivity, error) {
-	var acts []taskActivity
+func (d *dispatcher) taskActivity(ctx context.Context, id string) ([]activityEntry, error) {
+	var acts []activityEntry
 	err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts)
 	return acts, err
 }
@@ -395,7 +396,7 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 
 // workFromActivity folds a card's feed into its latest column visit and the
 // latest start of st within that visit.
-func workFromActivity(id string, acts []taskActivity, st stage) (workState, error) {
+func workFromActivity(id string, acts []activityEntry, st stage) (workState, error) {
 	var work workState
 	marker := workStartedPrefix + path.Base(st.script)
 	for _, a := range acts {

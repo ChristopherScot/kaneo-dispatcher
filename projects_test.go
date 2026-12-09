@@ -361,14 +361,14 @@ func TestCrossProjectRelationsCannotActivateWork(t *testing.T) {
 			f.addProject("second")
 			if relation == "subtask" {
 				f.kaneo.tasks["a"]["projectId"] = "second"
-				if _, err := f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false); err == nil {
+				if _, err := f.d.readWorkflow().workflowParent(t.Context(), "parent", []string{"a", "b", "c"}, false); err == nil {
 					t.Fatal("cross-project child activated")
 				}
 			} else {
 				f.kaneo.tasks["external"]["projectId"] = "second"
 				f.mergeTask("external", "main")
 				f.kaneo.relations = append(f.kaneo.relations, taskRelation{"external", "parent", "blocks"})
-				if _, err := f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false); err == nil {
+				if _, err := f.d.readWorkflow().workflowParent(t.Context(), "parent", []string{"a", "b", "c"}, false); err == nil {
 					t.Fatal("cross-project dependency accepted")
 				}
 			}

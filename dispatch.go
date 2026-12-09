@@ -487,10 +487,8 @@ func (d *dispatcher) ownedRepository(ctx context.Context, repo string) (reposito
 }
 
 // repoForTask is the repo a card is for, as owner/name, from its
-// repo:<name> label.
-//
-// ok is false when the card does not carry exactly one repo: label. An
-// error is a lookup that failed, which is a different thing.
+// repo:<name> label. An error is a lookup that failed, which is a different
+// thing from ok being false.
 func (d *dispatcher) repoForTask(ctx context.Context, id string) (repo string, ok bool, err error) {
 	repos, err := d.taskRepositories(ctx, id)
 	if err != nil {

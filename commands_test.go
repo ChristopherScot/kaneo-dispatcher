@@ -440,7 +440,7 @@ func TestWorkerAcceptanceRefreshesWorkflowAfterWait(t *testing.T) {
 	f := workflowFixture(t)
 	f.stale("to-do")
 	f.kaneo.relations = []taskRelation{{"parent", "t1", "subtask"}}
-	if _, err := f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"t1"}, false); err != nil {
+	if _, err := f.d.readWorkflow().workflowParent(t.Context(), "parent", []string{"t1"}, false); err != nil {
 		t.Fatal(err)
 	}
 	command := commandFor(t, f, "to-do")
