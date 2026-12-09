@@ -137,7 +137,7 @@ func TestQueueDoesNotBypassReservedStageAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.stageAvailable(cm, "urgent", "author"); !errors.Is(err, errPodBusy) {
+	if err := restarted.stageAvailable(t.Context(), cm, "urgent", "author", sessionBackend); !errors.Is(err, errPodBusy) {
 		t.Fatalf("restart lost reservation: %v", err)
 	}
 	f.reconcile(false)
@@ -229,14 +229,14 @@ func TestQueueHoldsUnverifiedMergeEvenAfterBlockedReport(t *testing.T) {
 	if err := f.d.saveCommandRecord(t.Context(), cm, "old", command); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.d.stageAvailable(cm, "next", "merge"); !errors.Is(err, errPodBusy) {
+	if err := f.d.stageAvailable(t.Context(), cm, "next", "merge", sessionBackend); !errors.Is(err, errPodBusy) {
 		t.Fatalf("unverified merge released stage: %v", err)
 	}
 	command.Outcome = "merge-succeeded"
 	if err := f.d.saveCommandRecord(t.Context(), cm, "old", command); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.d.stageAvailable(cm, "next", "merge"); err != nil {
+	if err := f.d.stageAvailable(t.Context(), cm, "next", "merge", sessionBackend); err != nil {
 		t.Fatalf("verified merge held stage: %v", err)
 	}
 }
@@ -265,10 +265,10 @@ func TestQueueReleasesOnlyDefiniteBusyRejections(t *testing.T) {
 				t.Fatalf("command: %+v %v", command, err)
 			}
 			if uncertain {
-				if command.Phase != "issued" || !errors.Is(f.d.stageAvailable(cm, "next", "author"), errPodBusy) {
+				if command.Phase != "issued" || !errors.Is(f.d.stageAvailable(t.Context(), cm, "next", "author", sessionBackend), errPodBusy) {
 					t.Fatal("uncertain launch lost reservation")
 				}
-			} else if command.Phase != "finished" || command.Outcome != "launch-rejected" || f.d.stageAvailable(cm, "next", "author") != nil {
+			} else if command.Phase != "finished" || command.Outcome != "launch-rejected" || f.d.stageAvailable(t.Context(), cm, "next", "author", sessionBackend) != nil {
 				t.Fatalf("busy rejection still reserved stage: %+v", command)
 			}
 		})

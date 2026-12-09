@@ -2,8 +2,8 @@ package main
 
 // The Job backend runs one issued command as one Kubernetes Job on the task
 // image, on a pod that owns nothing durable. The session backend in
-// dispatch.go, which execs into a role-pinned session pod, stays the
-// default; a card opts into Jobs with a label, and the backend it ran on is
+// dispatch.go execs into a role-pinned session pod. A card may override the
+// configured default with a label, and the backend it ran on is
 // recorded on its command. What the two backends share - command ownership,
 // attempt fencing, the frozen prompt, every gate - lives in runStage and
 // issueCommand; only the launch and the settle differ.
@@ -29,10 +29,7 @@ const (
 	jobBackend     = "job"
 
 	// backendLabelPrefix selects a card's execution backend, as repo: names
-	// its repository: backend:job opts one card into the Job backend. The
-	// label is on the card, where a human reads it, and nothing on the
-	// dispatcher side can switch every card at once; that is a later
-	// change to this default.
+	// its repository. It applies to the next command on that card.
 	backendLabelPrefix = "backend:"
 
 	// taskSet is the StatefulSet whose pinned image a worker Job runs.
@@ -58,7 +55,7 @@ var workerJobTemplate []byte
 // imageReader reads the image the task StatefulSet currently pins.
 type imageReader func(ctx context.Context) (string, error)
 
-// taskBackend is the backend a card selects, or the session default. The
+// taskBackend is the backend a card selects, or the deployment default. The
 // label is read at launch, so changing it affects the next attempt; the
 // attempt then records the backend it was issued on.
 func (d *dispatcher) taskBackend(ctx context.Context, id string) (string, error) {
@@ -80,8 +77,11 @@ func (d *dispatcher) taskBackend(ctx context.Context, id string) (string, error)
 		}
 		backend = value
 	}
+	if d.defaultBackend == jobBackend && backend == sessionBackend {
+		return "", blocked("backend:session conflicts with the deployment Job backend")
+	}
 	if backend == "" {
-		backend = sessionBackend
+		backend = d.defaultBackend
 	}
 	return backend, nil
 }
@@ -198,6 +198,12 @@ func (d *projectDispatcher) launchJob(ctx context.Context, c card, command *work
 // keeps a Job attempt safe after an older dispatcher rewrote its record
 // without the field (see workerCommand.Backend).
 func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) error {
+	return d.checkWorkerJob(ctx, command, true)
+}
+
+// Admission can clean up a terminal Job left by an unreported attempt.
+// The promotion idle check only observes Jobs, including during a dry run.
+func (d *dispatcher) checkWorkerJob(ctx context.Context, command *workerCommand, cleanup bool) error {
 	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
 	defer cancel()
 	name := jobName(command)
@@ -218,7 +224,7 @@ func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) erro
 	// 180-second grace that pushes a checkpoint. Under foreground propagation
 	// the Job object outlives its pod, so NotFound on a later pass is the
 	// proof the pod is gone. The log is in Loki by then.
-	if job.DeletionTimestamp == nil {
+	if cleanup && job.DeletionTimestamp == nil {
 		policy := metav1.DeletePropagationForeground
 		err := d.jobs.Delete(ctx, name, metav1.DeleteOptions{PropagationPolicy: &policy})
 		if err != nil && !apierrors.IsNotFound(err) {

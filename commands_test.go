@@ -580,7 +580,7 @@ func TestLostMergeAcknowledgmentReleasesNextMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(f.d.stageAvailable(cm, "next", "merge"), errPodBusy) || f.kaneo.tasks["t1"]["status"] != "done" {
+	if !errors.Is(f.d.stageAvailable(t.Context(), cm, "next", "merge", sessionBackend), errPodBusy) || f.kaneo.tasks["t1"]["status"] != "done" {
 		t.Fatal("failed report did not reproduce the occupied slot on Done")
 	}
 	// Replace the dispatcher, preserving only its external stores and APIs.

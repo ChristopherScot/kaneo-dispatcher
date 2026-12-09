@@ -21,6 +21,16 @@ import (
 
 const commandMap = "kaneo-commands"
 
+// Operators add the annotation to close admission and remove it to reopen.
+// Its presence on the command store fences new reservations with the same
+// resourceVersion as the command, even across replicas and conflict retries.
+const pauseAnnotation = "kaneo.home/dispatch-paused"
+
+func dispatchPaused(cm *corev1.ConfigMap) bool {
+	_, paused := cm.Annotations[pauseAnnotation]
+	return paused
+}
+
 type workerCommand struct {
 	BaseSync            *baseSync          `json:"baseSync,omitempty"`
 	Change              *operatorChange    `json:"change,omitempty"`
@@ -247,7 +257,7 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 	if task.Status != column || !latest.enteredAt.Equal(work.enteredAt) {
 		return nil, errCardChanged
 	}
-	if err := d.saveCommandRecord(ctx, cm, id, command); err != nil {
+	if err := d.writeCommandRecord(ctx, cm, id, command, true); err != nil {
 		return nil, err
 	}
 	if stale != nil {
@@ -931,14 +941,21 @@ func (d *dispatcher) recordRevert(ctx context.Context, cm *corev1.ConfigMap, rep
 // Retry metadata conflicts caused by other cards, never side effects. A change
 // to this key is a competing command and must be re-evaluated by its caller.
 func (d *dispatcher) saveCommandRecord(ctx context.Context, cm *corev1.ConfigMap, key string, value any, guards ...string) error {
+	return d.writeCommandRecord(ctx, cm, key, value, false, guards...)
+}
+
+func (d *dispatcher) writeCommandRecord(ctx context.Context, cm *corev1.ConfigMap, key string, value any, admitting bool, guards ...string) error {
 	expected := map[string]string{key: cm.Data[key]}
 	for _, guard := range guards {
 		expected[guard] = cm.Data[guard]
 	}
 	original := cm
 	for attempt := 0; attempt < 5; attempt++ {
+		if admitting && dispatchPaused(cm) {
+			return blocked("dispatch paused")
+		}
 		if command, ok := value.(*workerCommand); ok && command.Phase == "issued" {
-			if err := d.stageAvailable(cm, key, command.Stage); err != nil {
+			if err := d.stageAvailable(ctx, cm, key, command.Stage, command.Backend); err != nil {
 				return err
 			}
 		}
