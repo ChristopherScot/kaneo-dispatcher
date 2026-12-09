@@ -645,7 +645,7 @@ func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.Con
 		return err
 	}
 	if report.Event == "merge-succeeded" {
-		merged, err := d.mergedWork(ctx, report.Task)
+		merged, err := d.readWorkflow().mergedWork(ctx, report.Task)
 		if err != nil {
 			return err
 		}
@@ -767,7 +767,7 @@ func (d *projectDispatcher) finishReportedMerge(ctx context.Context, cm *corev1.
 		return blocked("no matching merge completion intent")
 	}
 	_, generation := d.kaneoLimit.state()
-	pr, err := d.mergedWork(ctx, id)
+	pr, err := d.readWorkflow().mergedWork(ctx, id)
 	if err != nil {
 		return err
 	}

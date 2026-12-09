@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -109,7 +110,7 @@ func TestSequentialWorkflowRecoveryAndMergeGates(t *testing.T) {
 	f.kaneo.labels["c"] = append(f.kaneo.labels["c"], manualLabel)
 	step := func(wantBlocked bool) {
 		t.Helper()
-		_, err := f.d.workflowParent(ctx, "parent", []string{"c", "b", "a"}, false)
+		_, err := f.d.workflowParent(ctx, f.d.readWorkflow(), "parent", []string{"c", "b", "a"}, false)
 		if wantBlocked && !errors.Is(err, errWorkflowBlocked) || !wantBlocked && err != nil {
 			t.Fatalf("step blocked=%v: %v", wantBlocked, err)
 		}
@@ -181,7 +182,7 @@ func TestWorkflowRejectsInvalidPlansAndRechecksAfterWake(t *testing.T) {
 	t.Run("cycle", func(t *testing.T) {
 		f := workflowFixture(t)
 		f.kaneo.relations = append(f.kaneo.relations, taskRelation{"a", "b", "blocks"}, taskRelation{"b", "a", "blocks"})
-		_, err := f.d.workflowParent(ctx, "parent", []string{"a", "b", "c"}, false)
+		_, err := f.d.workflowParent(ctx, f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 		if !errors.Is(err, errWorkflowBlocked) || f.kaneo.puts != 0 {
 			t.Fatalf("cycle did not fail closed: %v", err)
 		}
@@ -189,7 +190,7 @@ func TestWorkflowRejectsInvalidPlansAndRechecksAfterWake(t *testing.T) {
 	for _, mode := range []string{"paused", "manual"} {
 		t.Run(mode+" during wake", func(t *testing.T) {
 			f := workflowFixture(t)
-			_, err := f.d.workflowParent(ctx, "parent", []string{"a", "b", "c"}, false)
+			_, err := f.d.workflowParent(ctx, f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -222,7 +223,7 @@ func TestWorkflowRejectsInvalidPlansAndRechecksAfterWake(t *testing.T) {
 	})
 	t.Run("plan change and out-of-order child", func(t *testing.T) {
 		f := workflowFixture(t)
-		_, err := f.d.workflowParent(ctx, "parent", []string{"a", "b", "c"}, false)
+		_, err := f.d.workflowParent(ctx, f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -255,14 +256,14 @@ func TestWorkflowRejectsInvalidPlansAndRechecksAfterWake(t *testing.T) {
 	t.Run("child completed before first observation", func(t *testing.T) {
 		f := workflowFixture(t)
 		f.mergeTask("a", "main")
-		_, err := f.d.workflowParent(ctx, "parent", []string{"a", "b", "c"}, false)
+		_, err := f.d.workflowParent(ctx, f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 		if err != nil || f.kaneo.tasks["b"]["status"] != "to-do" {
 			t.Fatalf("already-completed child stalled the queue: %v", err)
 		}
 	})
 	t.Run("dry run", func(t *testing.T) {
 		f := workflowFixture(t)
-		_, err := f.d.workflowParent(ctx, "parent", []string{"a", "b", "c"}, true)
+		_, err := f.d.workflowParent(ctx, f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -328,7 +329,7 @@ func TestConcurrentActivationIssuesOnlyOneKaneoPut(t *testing.T) {
 	f.d.kaneoURL = srv.URL
 	first, second := make(chan error, 1), make(chan error, 1)
 	run := func(out chan<- error) {
-		_, err := f.d.workflowParent(ctx, "parent", []string{"a", "b", "c"}, false)
+		_, err := f.d.workflowParent(ctx, f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 		out <- err
 	}
 	go run(first)
@@ -360,7 +361,7 @@ func TestConcurrentActivationIssuesOnlyOneKaneoPut(t *testing.T) {
 	f.kaneo.mu.Lock()
 	f.kaneo.tasks["a"]["status"] = "in-progress"
 	f.kaneo.mu.Unlock()
-	_, err = f.d.workflowParent(ctx, "parent", []string{"a", "b", "c"}, false)
+	_, err = f.d.workflowParent(ctx, f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +373,7 @@ func TestConcurrentActivationIssuesOnlyOneKaneoPut(t *testing.T) {
 func TestWorkflowOrdersDependenciesThroughExternalTasks(t *testing.T) {
 	f := workflowFixture(t)
 	f.kaneo.relations = append(f.kaneo.relations, taskRelation{"b", "external", "blocks"}, taskRelation{"external", "a", "blocks"})
-	_, err := f.d.workflowParent(t.Context(), "parent", []string{"a", "b", "c"}, false)
+	_, err := f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,30 +418,30 @@ func TestUncertainWorkflowMoveRequiresObservedRecovery(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	f.d.kaneoURL = srv.URL
-	_, err := f.d.workflowParent(t.Context(), "parent", []string{"a", "b", "c"}, false)
+	_, err := f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 	if err == nil || attempts != 1 {
 		t.Fatalf("activation did not fail after claiming its move: attempts=%d err=%v", attempts, err)
 	}
-	_, err = f.d.workflowParent(t.Context(), "parent", []string{"a", "b", "c"}, false)
+	_, err = f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 	if !errors.Is(err, errWorkflowBlocked) || attempts != 1 {
 		t.Fatalf("uncertain PUT was replayed: attempts=%d err=%v", attempts, err)
 	}
 	f.kaneo.tasks["a"]["status"] = "to-do" // explicit operator recovery, observed by the next sweep
-	_, err = f.d.workflowParent(t.Context(), "parent", []string{"a", "b", "c"}, false)
+	_, err = f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 	if err != nil || attempts != 1 {
 		t.Fatalf("manual recovery failed: %v", err)
 	}
 	f.mergeTask("a", "main")
-	_, err = f.d.workflowParent(t.Context(), "parent", []string{"a", "b", "c"}, false)
+	_, err = f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 	if err != nil || f.kaneo.tasks["b"]["status"] != "to-do" {
 		t.Fatalf("queue did not advance after recovered child merged: %v", err)
 	}
 }
 
-// A real eight-child chain exhausted Kaneo's 100-request window before the
-// first child could be queued. Keep the budget on the complete activation,
-// including the fresh validation after moving the parent.
-func TestWorkflowActivationRequestBudget(t *testing.T) {
+// eightChildWorkflow is a parent in To Do with eight Backlog children, each
+// blocked by the previous one.
+func eightChildWorkflow(t *testing.T) (*fixture, []string) {
+	t.Helper()
 	f := workflowFixture(t)
 	f.kaneo.relations = nil
 	var children []string
@@ -454,7 +455,100 @@ func TestWorkflowActivationRequestBudget(t *testing.T) {
 			f.kaneo.relations = append(f.kaneo.relations, taskRelation{children[i-1], id, "blocks"})
 		}
 	}
-	_, err := f.d.workflowParent(t.Context(), "parent", children, false)
+	return f, children
+}
+
+// activeChild puts the parent In Progress with children[index] selected and
+// moved to To Do a while ago, as the sweep finds a running workflow.
+func (f *fixture) activeChild(children []string, index int, movedAgo time.Duration) {
+	f.t.Helper()
+	ctx := f.t.Context()
+	f.kaneo.tasks["parent"]["status"] = strandedColumn
+	f.kaneo.tasks[children[index]]["status"] = authorColumn
+	f.kaneo.activity[children[index]] = []map[string]string{{"type": "status_changed", "createdAt": ago(movedAgo), "oldStatus": backlogColumn, "newStatus": authorColumn}}
+	cm, _, err := loadWorkflow(ctx, f.d.stateMaps, "parent")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := saveState(ctx, f.d.stateMaps, cm, "parent", &workflow{Phase: awaitingChild, Order: children, Index: index}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// kaneoGETs routes Kaneo through a recorder. The returned function is every
+// GET path since it was last called.
+func (f *fixture) kaneoGETs() func() []string {
+	var mu sync.Mutex
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			mu.Lock()
+			seen = append(seen, r.URL.Path)
+			mu.Unlock()
+		}
+		f.kaneo.ServeHTTP(w, r)
+	}))
+	f.t.Cleanup(srv.Close)
+	f.d.kaneoURL = srv.URL
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		paths := seen
+		seen = nil
+		return paths
+	}
+}
+
+// beforeGET runs mutate once, just before the first GET of path is answered:
+// a human changing the board while a pass is still reading it.
+func (f *fixture) beforeGET(path string, mutate func()) {
+	done := false
+	upstream := f.d.kaneoURL
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !done && r.Method == http.MethodGet && r.URL.Path == path {
+			done = true
+			mutate()
+		}
+		req := r.Clone(r.Context())
+		req.RequestURI = ""
+		req.URL.Scheme, req.URL.Host = "http", strings.TrimPrefix(upstream, "http://")
+		resp, err := http.DefaultTransport.RoundTrip(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, v := range resp.Header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	f.t.Cleanup(srv.Close)
+	f.d.kaneoURL = srv.URL
+}
+
+func repeated(paths []string) []string {
+	seen := map[string]int{}
+	for _, p := range paths {
+		seen[p]++
+	}
+	var twice []string
+	for p, n := range seen {
+		if n > 1 {
+			twice = append(twice, fmt.Sprintf("%s x%d", p, n))
+		}
+	}
+	slices.Sort(twice)
+	return twice
+}
+
+// A real eight-child chain exhausted Kaneo's 100-request window before the
+// first child could be queued. Keep the budget on the complete activation,
+// including the fresh validation after moving the parent.
+func TestWorkflowActivationRequestBudget(t *testing.T) {
+	f, children := eightChildWorkflow(t)
+	_, err := f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", children, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,6 +559,116 @@ func TestWorkflowActivationRequestBudget(t *testing.T) {
 		t.Fatalf("activation used %d Kaneo requests; exhausts the real 100-request window", f.kaneo.hits)
 	}
 	t.Logf("eight-child activation: %d Kaneo requests", f.kaneo.hits)
+}
+
+// Reconciling an unchanged workflow reads each board fact once per card: the
+// parent's pass and the active child's gate each ask Kaneo for a task's
+// labels, relations, status and history at most once.
+func TestUnchangedWorkflowSweepReadsEachFactOncePerCard(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		done int // siblings already Done and merged before the active child
+	}{
+		{"first child active", 0},
+		{"seven siblings done", 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, children := eightChildWorkflow(t)
+			for _, id := range children[:tc.done] {
+				f.mergeTask(id, "main")
+			}
+			f.activeChild(children, tc.done, time.Minute)
+			gets := f.kaneoGETs()
+			total := 0
+			for _, c := range []struct{ id, column string }{{"parent", strandedColumn}, {children[tc.done], authorColumn}} {
+				var queue []queuedCard
+				if _, err := f.d.reconcileCard(t.Context(), c.column, card{ID: c.id}, false, board{}, &queue); err != nil {
+					t.Fatal(err)
+				}
+				paths := gets()
+				total += len(paths)
+				if twice := repeated(paths); len(twice) != 0 {
+					t.Errorf("reconciling %s re-read %v", c.id, twice)
+				}
+			}
+			t.Logf("%s: %d Kaneo GETs for the parent and its active child", tc.name, total)
+		})
+	}
+}
+
+// A pass plans from facts read at its start. The board can change before the
+// pass claims its move; the write re-reads what authorizes it. Each change
+// lands after the pass has read the fact it contradicts: the parent's labels
+// are read before its history, and the child's labels are first read by the
+// manual check right before the claim.
+func TestStalePlanningFactsCannotAuthorizeWorkflowMove(t *testing.T) {
+	for _, tc := range []struct {
+		name, during string
+		activated    bool
+		change       func(f *fixture)
+		want         error
+	}{
+		{"parent made manual", "/api/activity/parent", false, func(f *fixture) { f.kaneo.labels["parent"] = append(f.kaneo.labels["parent"], manualLabel) }, errWorkflowBlocked},
+		{"child made manual", "/api/activity/child-0", true, func(f *fixture) { f.kaneo.labels["child-0"] = append(f.kaneo.labels["child-0"], manualLabel) }, errWorkflowBlocked},
+		{"child dragged out of Backlog", "/api/label/task/child-0", true, func(f *fixture) {
+			f.kaneo.tasks["child-0"]["status"] = authorColumn
+			f.kaneo.activity["child-0"] = []map[string]string{{"type": "status_changed", "createdAt": ago(0), "oldStatus": backlogColumn, "newStatus": authorColumn}}
+		}, errCardChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, children := eightChildWorkflow(t)
+			if tc.activated {
+				f.kaneo.tasks["parent"]["status"] = strandedColumn
+				cm, _, err := loadWorkflow(t.Context(), f.d.stateMaps, "parent")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := saveState(t.Context(), f.d.stateMaps, cm, "parent", &workflow{Phase: readyChild, Order: children}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.beforeGET(tc.during, func() { tc.change(f) })
+			_, err := f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", children, false)
+			if !errors.Is(err, tc.want) || f.kaneo.puts != 0 {
+				t.Fatalf("stale pass authorized a move: puts=%d err=%v", f.kaneo.puts, err)
+			}
+		})
+	}
+}
+
+// The sweep queues a card from its planning pass; the launch gates again from
+// fresh facts, so a change after planning still stops it.
+func TestStaleSweepFactsCannotAuthorizeLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		change   func(f *fixture)
+		wantSkip string
+		wantWake bool
+	}{
+		{"manual label added", func(f *fixture) { f.kaneo.labels["child-0"] = append(f.kaneo.labels["child-0"], manualLabel) }, "requires manual", false},
+		{"detached from parent", func(f *fixture) {
+			f.kaneo.relations = slices.DeleteFunc(f.kaneo.relations, func(r taskRelation) bool { return r.Target == "child-0" && r.Type == "subtask" })
+		}, "detached from parent", false},
+		{"card moved on", func(f *fixture) {
+			f.kaneo.tasks["child-0"]["status"] = strandedColumn
+			f.kaneo.activity["child-0"] = append(f.kaneo.activity["child-0"], map[string]string{"type": "status_changed", "createdAt": ago(0), "oldStatus": authorColumn, "newStatus": strandedColumn})
+		}, errCardChanged.Error(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, children := eightChildWorkflow(t)
+			f.activeChild(children, 0, 20*time.Minute)
+			// The child's history is the last thing its planning pass reads.
+			f.beforeGET("/api/activity/child-0", func() { tc.change(f) })
+			s := f.reconcile(false)
+			if len(s.errors) != 0 || len(s.redispatched) != 0 || !slices.ContainsFunc(s.skipped, func(line string) bool { return strings.Contains(line, "child-0") && strings.Contains(line, tc.wantSkip) }) {
+				t.Fatalf("sweep did not stop the launch for %q: %+v", tc.wantSkip, s)
+			}
+			f.wantNoLaunch()
+			if woke := f.pods.wakes() > 0; woke != tc.wantWake {
+				t.Errorf("woke=%v, want %v", woke, tc.wantWake)
+			}
+		})
+	}
 }
 
 func TestWorkflowRefreshesAfterRateLimitWait(t *testing.T) {
@@ -483,13 +687,13 @@ func TestWorkflowRefreshesAfterRateLimitWait(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	f.d.kaneoURL = srv.URL
-	_, err := f.d.workflowParent(t.Context(), "parent", []string{"a", "b", "c"}, false)
+	_, err := f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 	if !limited || !errors.Is(err, errWorkflowBlocked) || f.kaneo.tasks["a"]["status"] != "backlog" || f.kaneo.puts != 1 {
 		t.Fatalf("stale validation activated child: limited=%v puts=%d err=%v", limited, f.kaneo.puts, err)
 	}
 	// Resuming must recover the observed parent move without a stranded claim.
 	f.kaneo.tasks["parent"]["status"] = "in-progress"
-	_, err = f.d.workflowParent(t.Context(), "parent", []string{"a", "b", "c"}, false)
+	_, err = f.d.workflowParent(t.Context(), f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false)
 	if err != nil || f.kaneo.tasks["a"]["status"] != "to-do" || f.kaneo.puts != 2 {
 		t.Fatalf("resume stranded or replayed the move: puts=%d err=%v", f.kaneo.puts, err)
 	}

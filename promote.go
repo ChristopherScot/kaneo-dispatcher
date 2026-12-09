@@ -209,8 +209,9 @@ func (d *projectDispatcher) idleBacklog(ctx context.Context) ([]card, error) {
 	}
 	// Parents stay In Progress to coordinate children. Check their identity
 	// only after ruling out work visible from the other columns alone.
+	read := d.readWorkflow()
 	for _, c := range inProgress {
-		_, isParent, err := d.parentChildren(ctx, c.ID)
+		_, isParent, err := read.parentChildren(ctx, c.ID)
 		if err != nil {
 			return nil, fmt.Errorf("check workflow parent %s: %w", c.name(), err)
 		}

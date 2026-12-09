@@ -24,7 +24,7 @@ func TestOperatorRevisionOfSequentialChild(t *testing.T) {
 			ctx := t.Context()
 			step := func() {
 				t.Helper()
-				if _, err := f.d.workflowParent(ctx, "parent", []string{"a", "b", "c"}, false); err != nil {
+				if _, err := f.d.workflowParent(ctx, f.d.readWorkflow(), "parent", []string{"a", "b", "c"}, false); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -202,14 +202,17 @@ func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep
 // read as "nothing to do", because a card nobody can see is the failure
 // this sweep exists for.
 func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c card, dryRun bool, b board, queue *[]queuedCard) (cardResult, error) {
-	children, isParent, err := d.parentChildren(ctx, c.ID)
+	// One planning pass per card: its labels, relations and history are read
+	// once here. A board write or launch re-reads what it depends on.
+	read := d.readWorkflow()
+	children, isParent, err := read.parentChildren(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
 	}
 	if isParent {
-		return d.workflowParent(ctx, c.ID, children, dryRun)
+		return d.workflowParent(ctx, read, c.ID, children, dryRun)
 	}
-	manual, err := d.manualTask(ctx, c.ID)
+	manual, err := read.manualTask(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
 	}
@@ -222,7 +225,7 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 		st = d.flow.routes()[authorColumn]
 	}
 
-	repo, ok, err := d.repoForTask(ctx, c.ID)
+	repo, ok, err := read.repoForTask(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
 	}
@@ -232,12 +235,12 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 	if err := d.requireRepository(repo); err != nil {
 		return cardResult{skipped, c.name() + ": " + err.Error()}, nil
 	}
-	pr, err := d.mergedWork(ctx, c.ID)
+	pr, err := read.mergedWork(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
 	}
 	if pr != nil {
-		if err := d.readWorkflow().requireYieldedDependency(ctx, c.ID); err != nil {
+		if err := read.requireYieldedDependency(ctx, c.ID); err != nil {
 			return cardResult{}, err
 		}
 		verified, err := d.mergeVerified(ctx, c.ID, pr.Number)
@@ -281,10 +284,10 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 		return cardResult{}, nil
 	}
 
-	if err := d.workflowGate(ctx, c.ID); err != nil {
+	if err := read.freshGate(ctx, c.ID); err != nil {
 		return cardResult{}, err
 	}
-	work, err := d.taskWork(ctx, c.ID, st)
+	work, err := read.taskWork(ctx, c.ID, st)
 	if err == nil {
 		work, err = d.commandWork(ctx, c.ID, st, work)
 	}
@@ -359,22 +362,38 @@ func (w workState) clock(c card) (time.Time, error) {
 	return at, nil
 }
 
+// taskActivity is one entry of a card's Kaneo activity feed, as the column
+// visit and stage start reads see it.
+type taskActivity struct {
+	Type      string `json:"type"`
+	CreatedAt string `json:"createdAt"`
+	Content   string `json:"content"`
+	EventData *struct {
+		NewStatus string `json:"newStatus"`
+		OldStatus string `json:"oldStatus"`
+	} `json:"eventData"`
+}
+
+func (d *dispatcher) taskActivity(ctx context.Context, id string) ([]taskActivity, error) {
+	var acts []taskActivity
+	err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts)
+	return acts, err
+}
+
 // taskWork reads a card's latest column visit and, for a stage, the latest
 // start of that stage within the visit. cardHistory is the stage-free read.
 func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workState, error) {
-	var acts []struct {
-		Type      string `json:"type"`
-		CreatedAt string `json:"createdAt"`
-		Content   string `json:"content"`
-		EventData *struct {
-			NewStatus string `json:"newStatus"`
-			OldStatus string `json:"oldStatus"`
-		} `json:"eventData"`
+	acts, err := d.taskActivity(ctx, id)
+	if err != nil {
+		return workState{}, err
 	}
+	return workFromActivity(id, acts, st)
+}
+
+// workFromActivity folds a card's feed into its latest column visit and the
+// latest start of st within that visit.
+func workFromActivity(id string, acts []taskActivity, st stage) (workState, error) {
 	var work workState
-	if err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts); err != nil {
-		return work, err
-	}
 	marker := workStartedPrefix + path.Base(st.script)
 	for _, a := range acts {
 		moved := a.Type == "status_changed"

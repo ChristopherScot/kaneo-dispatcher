@@ -495,17 +495,17 @@ func (d *dispatcher) ownedRepository(ctx context.Context, repo string) (reposito
 // error is a lookup that failed, which is a different thing.
 func (d *dispatcher) repoForTask(ctx context.Context, id string) (repo string, ok bool, err error) {
 	repos, err := d.taskRepositories(ctx, id)
-	if err != nil || len(repos) != 1 {
-		return "", false, err
-	}
-	return repos[0], true, nil
+	repo, ok = singleRepository(repos)
+	return repo, ok, err
 }
 
 func (d *dispatcher) taskRepositories(ctx context.Context, id string) ([]string, error) {
 	labels, err := d.taskLabels(ctx, id)
-	if err != nil {
-		return nil, err
-	}
+	return d.repositories(labels), err
+}
+
+// repositories is every repo: label among labels, as owner/name.
+func (d *dispatcher) repositories(labels []string) []string {
 	var repos []string
 	for _, l := range labels {
 		if r, found := strings.CutPrefix(l, "repo:"); found {
@@ -515,7 +515,16 @@ func (d *dispatcher) taskRepositories(ctx context.Context, id string) ([]string,
 			repos = append(repos, r)
 		}
 	}
-	return repos, nil
+	return repos
+}
+
+// singleRepository is the one repository a card is for, or ok false when the
+// card carries no repo: label or more than one.
+func singleRepository(repos []string) (repo string, ok bool) {
+	if len(repos) != 1 {
+		return "", false
+	}
+	return repos[0], true
 }
 
 // taskLabels is every label name on a card. /api/label/task/{id}, not
