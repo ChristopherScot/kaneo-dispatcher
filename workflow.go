@@ -86,8 +86,9 @@ type workflowTask struct {
 //
 // Every method declared on this type reads from the pass; anything reached
 // through the embedded dispatcher, spelled r.projectDispatcher.X, is a fresh
-// read. A check derived from a cached read is declared here as well as on the
-// dispatcher, or pass callers silently get the fresh one.
+// read. A fresh check that must still honour the pass's obligations runs on
+// r.revalidation(). A check derived from a cached read is declared here as
+// well as on the dispatcher, or pass callers silently get the fresh one.
 type workflowRead struct {
 	*projectDispatcher
 	tasks           map[string]workflowTask
@@ -117,9 +118,11 @@ func (r *workflowRead) reset() {
 }
 
 // revalidation is a copy of the pass with its board facts reset; whatever
-// reset keeps, such as a pending obligation, still applies. It is a copy
-// rather than r.reset() so that r.fresh() keeps vouching for the facts the
-// decision was planned from.
+// reset keeps still applies, and obligations is shared with r, not copied, so
+// the check must only read it. It is a copy rather than r.reset() so that
+// r.fresh() keeps vouching for the facts the decision was planned from. The
+// copy starts at the same or a later generation, so that one r.fresh() check
+// covers the revalidation too.
 func (r *workflowRead) revalidation() *workflowRead {
 	check := *r
 	check.reset()
