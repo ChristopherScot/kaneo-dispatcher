@@ -38,10 +38,12 @@ type workflow struct {
 }
 
 type workflowMove struct {
-	Task  string    `json:"task"`
-	From  string    `json:"from"`
-	To    string    `json:"to"`
-	Visit time.Time `json:"visit"`
+	// Only a verified merge-succeeded report binds its command to the Done move.
+	MergeCommand string    `json:"mergeCommand,omitempty"`
+	Task         string    `json:"task"`
+	From         string    `json:"from"`
+	To           string    `json:"to"`
+	Visit        time.Time `json:"visit"`
 }
 
 // Observations are live facts, not persisted states. In particular, a claimed

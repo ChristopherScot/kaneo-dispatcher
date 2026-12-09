@@ -107,9 +107,48 @@ func (d *dispatcher) reconcile(ctx context.Context, dryRun bool) (sweep, error) 
 	return out, nil
 }
 
+func (d *projectDispatcher) recoverCommands(ctx context.Context, out *sweep) error {
+	cm, err := d.commandStore(ctx)
+	if err != nil {
+		return err
+	}
+	for id := range cm.Data {
+		if !isCommandRecord(id) {
+			continue
+		}
+		command, err := readCommand(cm, id)
+		if err != nil {
+			return err
+		}
+		if command == nil || command.Project != d.project {
+			continue
+		}
+		switch {
+		case command.Handoff != nil && command.Phase == dependencyPending:
+			err = d.finishDependency(ctx, id, command)
+		case command.Stage == "merge" && command.Phase == "reporting" && command.MergePR > 0:
+			err = d.finishReportedMerge(ctx, cm, id, command)
+			if err == nil {
+				out.completed = append(out.completed, id+": acknowledged verified merge")
+			}
+		default:
+			continue
+		}
+		if err != nil {
+			detail := fmt.Sprintf("%s: command %s recovery: %s", d.reportID(id), d.reportID(command.ID), d.reportRefusal(err))
+			if errors.Is(err, errWorkflowBlocked) {
+				out.skipped = append(out.skipped, detail)
+			} else {
+				out.errors = append(out.errors, detail)
+			}
+		}
+	}
+	return nil
+}
+
 func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep, queue *[]queuedCard) error {
 	if !dryRun {
-		if err := d.recoverDependencies(ctx, out); err != nil {
+		if err := d.recoverCommands(ctx, out); err != nil {
 			return err
 		}
 	}
@@ -286,6 +325,7 @@ const workStartedPrefix = "Work started: "
 type workState struct {
 	enteredAt     time.Time
 	previousVisit time.Time
+	from, to      string // endpoints of the latest status change
 	startedAt     time.Time
 	// destinations is every column the card was ever moved into, from
 	// Kaneo's own history: Kaneo returns a task's full feed when no limit is
@@ -328,6 +368,7 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 		Content   string `json:"content"`
 		EventData *struct {
 			NewStatus string `json:"newStatus"`
+			OldStatus string `json:"oldStatus"`
 		} `json:"eventData"`
 	}
 	var work workState
@@ -348,6 +389,13 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 		if moved && at.After(work.enteredAt) {
 			work.previousVisit = work.enteredAt
 			work.enteredAt = at
+			work.from, work.to = "", ""
+			if a.EventData != nil {
+				work.from, work.to = a.EventData.OldStatus, a.EventData.NewStatus
+			}
+		} else if moved && at.Equal(work.enteredAt) {
+			// Equal timestamps do not identify a unique last move.
+			work.from, work.to = "", ""
 		} else if moved && at.Before(work.enteredAt) && at.After(work.previousVisit) {
 			work.previousVisit = at
 		}
