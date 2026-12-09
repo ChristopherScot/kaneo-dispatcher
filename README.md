@@ -681,8 +681,15 @@ Command and move intent entries use the task ID and `move.<task-id>` keys in
 command replacement. Kubernetes resource versions protect competing writers;
 unrelated metadata conflicts are retried without replaying a board PUT.
 
-A crash or read failure after saving `starting`/`reporting` deliberately holds
-that command. Moving the card alone does not clear this uncertainty:
+When a merge worker reports successful CI on the merge commit, the dispatcher
+records its command ID in the Done move intent. If the move lands and the
+final acknowledgment is interrupted, the next reconciliation checks the
+current repository, merged PR and authorized head, revert evidence, and the
+exact Mergeable-to-Done visit. It finishes the matching command and releases
+the merge slot. This recovery only reads the external systems.
+
+Older move intents without a command ID, mismatched evidence, and other
+uncertain `starting` or `reporting` commands require operator recovery:
 
 1. Pause the card and stop its old worker (or confirm it has exited and released
    its pod lock). Inspect the card activity and the command's exact PR/head,

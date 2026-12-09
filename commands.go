@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -396,7 +397,9 @@ func (d *dispatcher) workerEvent(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	if err := d.acceptReport(ctx, report); err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		reason := d.reportRefusal(err)
+		slog.Warn("worker report refused", "task", d.reportID(report.Task), "command", d.reportID(report.Command), "event", d.reportID(report.Event), "reason", reason)
+		http.Error(w, reason, http.StatusConflict)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -406,6 +409,31 @@ func (d *dispatcher) workerEvent(w http.ResponseWriter, r *http.Request) {
 		// Once its acknowledgment is durable, explicitly deliver the handoff.
 		d.detach(r, func(ctx context.Context) { d.runSweep(ctx, false) })
 	}
+}
+
+func (d *dispatcher) reportID(value string) string {
+	if !changeID.MatchString(value) {
+		return "[invalid]"
+	}
+	return d.redactReport(value)
+}
+
+// Admission errors can echo a rejected ConfigMap, including frozen prompts.
+func (d *dispatcher) reportRefusal(err error) string {
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		return fmt.Sprintf("command store: %s (%d)", status.Status().Reason, status.Status().Code)
+	}
+	return d.redactReport(err.Error())
+}
+
+func (d *dispatcher) redactReport(reason string) string {
+	for _, key := range []string{d.apiKey, d.ghToken, string(d.secret)} {
+		if key != "" {
+			reason = strings.ReplaceAll(reason, key, "[redacted]")
+		}
+	}
+	return reason
 }
 
 func (d *dispatcher) acceptReport(ctx context.Context, report workerReport) error {
@@ -427,6 +455,16 @@ func (d *dispatcher) acceptReport(ctx context.Context, report workerReport) erro
 		scope, err := d.commandScope(report.Task, command)
 		if err != nil {
 			return err
+		}
+		// A lost HTTP response can be retried after a sweep or the original
+		// request committed the terminal record. Acknowledge only that receipt.
+		if report.Event == "merge-succeeded" && command.Stage == "merge" {
+			if command.mergeFinished(report.Command) {
+				return nil
+			}
+			if command.Phase == "reporting" {
+				return scope.finishReportedMerge(ctx, cm, report.Task, command)
+			}
 		}
 		err = scope.acceptReportAttempt(ctx, report, cm, command, legacy)
 		if !errors.Is(err, errKaneoObservationChanged) && !apierrors.IsConflict(err) {
@@ -601,7 +639,7 @@ func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.Con
 		if err != nil {
 			return err
 		}
-		if merged == nil || command.MergePR != merged.Number || command.MergeSHA != merged.Head.SHA {
+		if !command.matchesMerge(merged) {
 			return blocked("no qualifying commanded merge")
 		}
 	}
@@ -611,6 +649,9 @@ func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.Con
 	}
 	if _, current := d.kaneoLimit.state(); current != generation {
 		return errKaneoObservationChanged
+	}
+	if report.Event == "merge-succeeded" {
+		prepared.intent.MergeCommand = command.ID
 	}
 	previous := *command
 	command.Phase = phase
@@ -638,6 +679,12 @@ func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.Con
 	current, err := readCommand(cm, report.Task)
 	if err != nil {
 		return err
+	}
+	if current != nil && current.ID == command.ID && report.Event == "merge-succeeded" {
+		if current.mergeFinished(report.Command) {
+			return nil // A concurrent sweep acknowledged this report.
+		}
+		return d.finishReportedMerge(ctx, cm, report.Task, current)
 	}
 	if current == nil || current.ID != command.ID || current.Phase != phase {
 		return blocked("command changed during report")
@@ -683,6 +730,74 @@ func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.Con
 		return err
 	}
 	return d.saveCommandRecord(ctx, cm, report.Task, command)
+}
+
+func (command *workerCommand) mergeFinished(id string) bool {
+	return command != nil && command.ID == id && command.Stage == "merge" && command.Phase == "finished" && command.Outcome == "merge-succeeded"
+}
+
+func (command *workerCommand) matchesMerge(pr *pullRequest) bool {
+	return pr != nil && command.MergePR > 0 && command.MergeSHA != "" &&
+		pr.Number == command.MergePR && pr.Head.SHA == command.MergeSHA && strings.EqualFold(pr.Head.Repo.FullName, command.Repo)
+}
+
+// finishReportedMerge acknowledges an already applied move. It never writes
+// to Kaneo or GitHub. The bound move proves the worker reported successful
+// post-merge CI; a merged PR on its own cannot supply that evidence.
+func (d *projectDispatcher) finishReportedMerge(ctx context.Context, cm *corev1.ConfigMap, id string, cmd *workerCommand) error {
+	if err := d.checkCommandScope(id, cmd); err != nil {
+		return err
+	}
+	move, err := readMove(cm, id)
+	if err != nil {
+		return err
+	}
+	if cmd.Stage != "merge" || cmd.Phase != "reporting" || cmd.Column != "mergeable" ||
+		move.MergeCommand != cmd.ID || move.Task != id || move.From != cmd.Column || move.To != "done" || !move.Visit.Equal(cmd.Visit) {
+		return blocked("no matching merge completion intent")
+	}
+	_, generation := d.kaneoLimit.state()
+	pr, err := d.mergedWork(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !cmd.matchesMerge(pr) {
+		return blocked("no qualifying commanded merge")
+	}
+	task, err := d.workflowTask(ctx, id)
+	if err != nil {
+		return err
+	}
+	history, err := d.cardHistory(ctx, id)
+	if err != nil {
+		return err
+	}
+	if task.Status != move.To || history.from != move.From || history.to != move.To ||
+		!history.previousVisit.Equal(move.Visit) || !history.enteredAt.After(move.Visit) {
+		return blocked("matching Done activity not observed; command held")
+	}
+	if _, current := d.kaneoLimit.state(); current != generation {
+		return errKaneoObservationChanged
+	}
+	cmd.Phase, err = fsmEvent(ctx, newCommandFSM(cmd.Phase), "reported")
+	if err != nil {
+		return err
+	}
+	cmd.Outcome, cmd.Column, cmd.Visit = "merge-succeeded", move.To, history.enteredAt
+	cmd.BaseSync = nil
+	if cmd.Prompt != nil {
+		cmd.Prompt.Payload = ""
+	}
+	err = d.saveCommandRecord(ctx, cm, id, cmd, moveKey(id), revertedPrefix+id)
+	if err != nil {
+		// The worker and a sweep can verify concurrently, or an update can
+		// commit before its reply is lost. Only this terminal receipt is an ACK.
+		stored, readErr := d.lastCommand(ctx, id)
+		if readErr == nil && stored.mergeFinished(cmd.ID) {
+			return nil
+		}
+	}
+	return err
 }
 
 // commandWork supplements old activity receipts during rollout. The stored

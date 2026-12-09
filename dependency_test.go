@@ -69,7 +69,7 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 			recover := func() {
 				t.Helper()
 				out := sweep{}
-				if err := f.d.recoverDependencies(ctx, &out); err != nil || len(out.errors) > 0 {
+				if err := f.d.recoverCommands(ctx, &out); err != nil || len(out.errors) > 0 {
 					t.Fatalf("recover %v %v", err, out.errors)
 				}
 			}
@@ -81,7 +81,7 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 			f.pods.busy = false
 			if scenario == "proposal-lost-create" {
 				var failed sweep
-				if err := f.d.recoverDependencies(ctx, &failed); err != nil || len(failed.errors) != 1 || f.kaneo.createAttempts != 1 {
+				if err := f.d.recoverCommands(ctx, &failed); err != nil || len(failed.errors) != 1 || f.kaneo.createAttempts != 1 {
 					t.Fatalf("uncertain create: %v %+v", err, failed)
 				}
 			}

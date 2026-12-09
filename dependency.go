@@ -200,34 +200,6 @@ func (r *workflowRead) describeCycle(ctx context.Context, cycle *dependencyCycle
 
 // A successful worker response acknowledges the durable report. Reconciliation
 // finishes it only after the reporting stage's lock has been released.
-func (d *projectDispatcher) recoverDependencies(ctx context.Context, out *sweep) error {
-	cm, err := d.commandStore(ctx)
-	if err != nil {
-		return err
-	}
-	for id := range cm.Data {
-		if !isCommandRecord(id) {
-			continue
-		}
-		command, err := readCommand(cm, id)
-		if err != nil {
-			return err
-		}
-		if command == nil || command.Handoff == nil || command.Phase != dependencyPending || command.Project != d.project {
-			continue
-		}
-		if err := d.finishDependency(ctx, id, command); err != nil {
-			detail := fmt.Sprintf("%s: dependency handoff: %v", id, err)
-			if errors.Is(err, errWorkflowBlocked) {
-				out.skipped = append(out.skipped, detail)
-			} else {
-				out.errors = append(out.errors, detail)
-			}
-		}
-	}
-	return nil
-}
-
 func (d *projectDispatcher) finishDependency(ctx context.Context, id string, command *workerCommand) error {
 	if err := d.checkCommandScope(id, command); err != nil {
 		return err

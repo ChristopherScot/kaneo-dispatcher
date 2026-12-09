@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -529,5 +530,100 @@ func TestAuthorContractGuardsCompletion(t *testing.T) {
 				t.Fatalf("invalid contract claimed command: %+v %v", after, err)
 			}
 		})
+	}
+}
+
+func TestLostMergeAcknowledgmentReleasesNextMerge(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	f.enqueue("t1", "mergeable", "high", time.Now().Add(-time.Hour))
+	f.enqueue("next", "mergeable", "low", time.Now().Add(-time.Hour))
+	command := commandFor(t, f, "mergeable")
+	authorize := func(id string, command *workerCommand) {
+		t.Helper()
+		pr := f.github.prs["TestOwner:fix/"+id][0]
+		pr["base"] = map[string]any{"ref": "main", "repo": map[string]string{"full_name": "TestOwner/testrepo"}}
+		report := workerReport{Task: id, Command: command.ID, Event: "merge-started", PromptDigest: command.Prompt.Digest}
+		if err := f.d.acceptReport(ctx, report); err != nil {
+			t.Fatal(err)
+		}
+		report.Event, report.PR, report.SHA = "merge-authorize", 1, "abc"
+		if err := f.d.acceptReport(ctx, report); err != nil {
+			t.Fatal(err)
+		}
+		pr["merged_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	authorize("t1", command)
+
+	// Fail only the read-back after Kaneo committed the first card's Done PUT.
+	var wrote atomic.Bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/task/t1" {
+			if r.Method == "PUT" {
+				wrote.Store(true)
+			}
+			if r.Method == "GET" && wrote.CompareAndSwap(true, false) {
+				http.Error(w, "sensitive upstream body", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		f.kaneo.ServeHTTP(w, r)
+	}))
+	t.Cleanup(api.Close)
+	f.d.kaneoURL = api.URL
+	if code := reportTo(t, f, command, "merge-succeeded"); code != 409 {
+		t.Fatalf("expected refused acknowledgment, got %d", code)
+	}
+	f.wantLog("GET /api/task/t1: unexpected status 503")
+	originalPuts := f.kaneo.puts
+	cm, err := f.d.commandStore(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(f.d.stageAvailable(cm, "next", "merge"), errPodBusy) || f.kaneo.tasks["t1"]["status"] != "done" {
+		t.Fatal("failed report did not reproduce the occupied slot on Done")
+	}
+	// Replace the dispatcher, preserving only its external stores and APIs.
+	fresh := newFixture(t)
+	fresh.d.stateMaps = f.d.stateMaps
+	fresh.d.kaneoURL, fresh.d.githubURL = f.d.kaneoURL, f.d.githubURL
+	f.d = fresh.d
+
+	pr := f.github.prs["TestOwner:fix/t1"][0]
+	head := pr["head"].(map[string]any)
+	head["sha"] = "different"
+	f.reconcile(false)
+	if len(fresh.pods.launches()) != 0 {
+		t.Fatal("a mismatched head released the merge stage")
+	}
+	head["sha"] = "abc"
+	s := f.reconcile(false)
+	next, err := f.d.lastCommand(ctx, "next")
+	if err != nil || next == nil || next.Stage != "merge" || len(s.redispatched) != 1 || len(fresh.pods.launches()) != 1 || f.kaneo.puts != originalPuts {
+		t.Fatalf("next merge after restart: %+v, next=%+v, puts=%d, err=%v", s, next, f.kaneo.puts, err)
+	}
+	if got := reportTo(t, f, command, "merge-succeeded"); got != 200 || f.kaneo.puts != originalPuts {
+		t.Fatalf("duplicate completion: %d, puts=%d", got, f.kaneo.puts)
+	}
+	authorize("next", next)
+	// Another dispatcher persists the same terminal receipt after our read.
+	store := f.d.stateMaps
+	won := false
+	f.d.stateMaps = commandStoreHook{store, func(cm *corev1.ConfigMap) error {
+		candidate, err := readCommand(cm, "next")
+		if err != nil || won || !candidate.mergeFinished(next.ID) {
+			return err
+		}
+		won = true
+		if _, err := store.Update(ctx, cm.DeepCopy(), metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		return apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, commandMap, errors.New("concurrent acknowledgment"))
+	}}
+	if err := f.d.acceptReport(ctx, workerReport{Task: "next", Command: next.ID, Event: "merge-succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+	if !won || f.kaneo.tasks["next"]["status"] != "done" || f.kaneo.puts != originalPuts+1 {
+		t.Fatal("next card did not merge and reach Done exactly once")
 	}
 }
