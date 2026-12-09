@@ -623,6 +623,20 @@ func TestStalePlanningFactsCannotAuthorizeWorkflowMove(t *testing.T) {
 			},
 			want: errCardChanged,
 		},
+		{
+			name:      "child gains a blocker after its relations were read",
+			during:    "/api/activity/child-0",
+			activated: true,
+			change:    addUnfinishedBlocker("child-0"),
+			want:      errWorkflowBlocked,
+		},
+		{
+			name:      "child gains a blocker during the pre-write label read",
+			during:    "/api/label/task/child-0",
+			activated: true,
+			change:    addUnfinishedBlocker("child-0"),
+			want:      errWorkflowBlocked,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, children := eightChildWorkflow(t)
@@ -642,6 +656,15 @@ func TestStalePlanningFactsCannotAuthorizeWorkflowMove(t *testing.T) {
 				t.Fatalf("stale pass authorized a move: puts=%d err=%v", f.kaneo.puts, err)
 			}
 		})
+	}
+}
+
+// addUnfinishedBlocker makes a Backlog task outside the workflow block id.
+func addUnfinishedBlocker(id string) func(f *fixture) {
+	return func(f *fixture) {
+		f.kaneo.tasks["external"] = map[string]any{"id": "external", "projectId": "proj", "status": "backlog", "number": 99}
+		f.kaneo.labels["external"] = []string{"repo:testrepo"}
+		f.kaneo.relations = append(f.kaneo.relations, taskRelation{"external", id, "blocks"})
 	}
 }
 

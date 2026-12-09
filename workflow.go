@@ -116,6 +116,15 @@ func (r *workflowRead) reset() {
 	r.activity = make(map[string][]activityEntry)
 }
 
+// revalidation is an empty pass for the same caller: no board facts, but the
+// same handoff being applied and the same accepted obligations, so a pending
+// edge still blocks.
+func (r *workflowRead) revalidation() *workflowRead {
+	check := r.projectDispatcher.readWorkflow()
+	check.applyingHandoff, check.obligations = r.applyingHandoff, r.obligations
+	return check
+}
+
 func (r *workflowRead) fresh() bool {
 	_, generation := r.kaneoLimit.state()
 	return r.generation == generation
@@ -671,8 +680,7 @@ func nextWorkflow(ctx context.Context, state workflow, seen workflowObservation)
 //
 // The pass it runs on is reset in place after every board write and after a
 // rate-limit wait. Before a write the manual label, status and column visit
-// are re-read; relations and dependency completion come from the pass, which
-// fresh() guarantees were read within the current rate-limit generation.
+// are re-read, and so is a queued child's dependency closure (#38).
 func (r *workflowRead) workflowParent(ctx context.Context, id string, children []string, dry bool) (cardResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -764,9 +772,11 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 			return result, nil
 		}
 		if decision.Move != nil {
-			// The planning pass may have read the labels a while ago; a board
-			// write needs the manual gate as it stands now.
-			manual, err := r.projectDispatcher.manualTask(ctx, decision.Move.Task)
+			// The planning pass may have read labels and relations a while
+			// ago; a board write needs the manual gate and the dependency
+			// closure as they stand now.
+			check := r.revalidation()
+			manual, err := check.manualTask(ctx, decision.Move.Task)
 			if err != nil {
 				return result, err
 			}
@@ -774,7 +784,7 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 				return result, blocked("%s requires manual work/approval (%s)", decision.Move.Task, manualLabel)
 			}
 			if decision.Move.Task != id {
-				if err := r.dependenciesReady(ctx, decision.Move.Task); err != nil {
+				if err := check.dependenciesReady(ctx, decision.Move.Task); err != nil {
 					return result, err
 				}
 			}
