@@ -375,9 +375,8 @@ type activityEntry struct {
 	} `json:"eventData"`
 }
 
-// taskActivity is the one read behind taskWork and cardHistory. A pass
-// (workflowRead) keeps its own copy of this read, so a fold added here needs
-// a twin there or pass callers silently get the dispatcher's fresh read.
+// taskActivity is the one read behind taskWork and cardHistory. A pass caches
+// this read; see workflowRead.
 func (d *dispatcher) taskActivity(ctx context.Context, id string) ([]activityEntry, error) {
 	var acts []activityEntry
 	err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts)

@@ -534,10 +534,7 @@ func singleRepository(repos []string) (repo string, ok bool) {
 
 // taskLabels is every label name on a card. /api/label/task/{id}, not
 // /api/task/{id}: the task endpoint does not return labels at all.
-//
-// A pass (workflowRead) keeps its own copy of this read, so a check derived
-// from labels here needs a twin there or pass callers silently get the
-// dispatcher's fresh read.
+// A pass caches this read; see workflowRead.
 func (d *dispatcher) taskLabels(ctx context.Context, id string) ([]string, error) {
 	var labels []struct {
 		Name string `json:"name"`
