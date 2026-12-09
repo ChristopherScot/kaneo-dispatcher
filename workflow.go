@@ -116,13 +116,14 @@ func (r *workflowRead) reset() {
 	r.activity = make(map[string][]activityEntry)
 }
 
-// revalidation is an empty pass for the same caller: no board facts, but the
-// same handoff being applied and the same accepted obligations, so a pending
-// edge still blocks.
+// revalidation is a copy of the pass with its board facts reset; whatever
+// reset keeps, such as a pending obligation, still applies. It is a copy
+// rather than r.reset() so that r.fresh() keeps vouching for the facts the
+// decision was planned from.
 func (r *workflowRead) revalidation() *workflowRead {
-	check := r.projectDispatcher.readWorkflow()
-	check.applyingHandoff, check.obligations = r.applyingHandoff, r.obligations
-	return check
+	check := *r
+	check.reset()
+	return &check
 }
 
 func (r *workflowRead) fresh() bool {
@@ -680,7 +681,7 @@ func nextWorkflow(ctx context.Context, state workflow, seen workflowObservation)
 //
 // The pass it runs on is reset in place after every board write and after a
 // rate-limit wait. Before a write the manual label, status and column visit
-// are re-read, and so is a queued child's dependency closure (#38).
+// are re-read, and so is the moved task's dependency closure (#38).
 func (r *workflowRead) workflowParent(ctx context.Context, id string, children []string, dry bool) (cardResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -783,10 +784,8 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 			if manual {
 				return result, blocked("%s requires manual work/approval (%s)", decision.Move.Task, manualLabel)
 			}
-			if decision.Move.Task != id {
-				if err := check.dependenciesReady(ctx, decision.Move.Task); err != nil {
-					return result, err
-				}
+			if err := check.dependenciesReady(ctx, decision.Move.Task); err != nil {
+				return result, err
 			}
 		}
 		var prepared *ticketMove

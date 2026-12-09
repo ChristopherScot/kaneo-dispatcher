@@ -624,6 +624,12 @@ func TestStalePlanningFactsCannotAuthorizeWorkflowMove(t *testing.T) {
 			want: errCardChanged,
 		},
 		{
+			name:   "parent gains a blocker after its relations were read",
+			during: "/api/activity/parent",
+			change: addUnfinishedBlocker("parent"),
+			want:   errWorkflowBlocked,
+		},
+		{
 			name:      "child gains a blocker after its relations were read",
 			during:    "/api/activity/child-0",
 			activated: true,
@@ -659,7 +665,8 @@ func TestStalePlanningFactsCannotAuthorizeWorkflowMove(t *testing.T) {
 	}
 }
 
-// addUnfinishedBlocker makes a Backlog task outside the workflow block id.
+// addUnfinishedBlocker adds an unfinished Backlog task, outside the workflow,
+// that blocks id.
 func addUnfinishedBlocker(id string) func(f *fixture) {
 	return func(f *fixture) {
 		f.kaneo.tasks["external"] = map[string]any{"id": "external", "projectId": "proj", "status": "backlog", "number": 99}
