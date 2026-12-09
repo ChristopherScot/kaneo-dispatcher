@@ -26,6 +26,7 @@ image:
 
 env:
     DISPATCH_NS: claude-pods
+    KANEO_DEFAULT_BACKEND: job
     NIGHTLY_OWNER: ChristopherScot
     RECONCILE_STALE: 4h
     RECONCILE_UNCLAIMED: 15m

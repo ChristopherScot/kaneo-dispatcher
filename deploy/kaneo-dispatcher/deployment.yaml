@@ -68,6 +68,8 @@ spec:
               value: "claude-pods"
             - name: KANEO_API_URL
               value: "http://kaneo.kaneo.svc.cluster.local:5173"
+            - name: KANEO_DEFAULT_BACKEND
+              value: "job"
             - name: KANEO_PROJECT_ID
               value: "pwz0urubiajnchag39tcbjkl"
             - name: NIGHTLY_OWNER
