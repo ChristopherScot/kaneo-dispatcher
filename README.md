@@ -25,7 +25,7 @@ step with the column graph written down in
    against `NIGHTLY_OWNER` (`ChristopherScot` in production). Every stage accepts
    any repository under that exact GitHub owner, including new repositories.
    The same labels select the card's execution backend: a session pod unless
-   the card carries `backend:job` (see Execution backends below).
+   the card selects Jobs by label or deployment default (see Execution backends below).
 4. On the session backend, the `claude-session` StatefulSet is woken: scaled
    to one past the highest ordinal `routes` names and waited on until every
    pod is ready, bounded at ten minutes. The `session-sleep` CronJob in
@@ -108,13 +108,21 @@ recorded on it as `backend`:
   on `:latest` changes only later attempts. Changing the spec is a change to
   both repositories and a dispatcher rollout.
 
-A card selects the Job backend with a `backend:job` label, read at launch
-like its `repo:` label; `backend:session` says the default out loud, and any
-other `backend:` value, or two of them, holds the card with the reason. The
-label is per card and visible on it. There is no dispatcher-side switch: the
-session backend stays the default until a later change says otherwise, and
-the migration parent and its children stay on it. Opt in disposable
-standalone test tickets, not children of a frozen plan.
+The deployment selects the backend for unlabelled tickets with
+`KANEO_DEFAULT_BACKEND` (`session` when unset, or `job`). In session
+mode, `backend:job` opts a ticket into Jobs. In Job mode, an explicit
+`backend:session` holds the ticket so a normal dispatch cannot restart
+a retired worker. Conflicting or unknown labels hold the ticket in both modes.
+
+An external operator can pause admission by adding the annotation
+`kaneo.home/dispatch-paused` to `kaneo-commands` in the dispatcher
+namespace. Any value closes admission. The annotation shares the command
+reservation's Kubernetes resource version, so a concurrent issue either
+commits before the pause and must be drained, or observes the pause.
+Webhooks and reconciliation still accept existing worker reports and
+recover uncertain operations. Removing the annotation resumes admission.
+Wait for every old dispatcher pod to exit before reopening admission after
+a backend change. See the CLA-27 cutover procedure in the homelab repository.
 
 Switching the label affects the next attempt only. Nothing replaces an
 attempt that may still be writing to the task branch, on either backend:

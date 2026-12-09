@@ -430,6 +430,9 @@ func TestPromoteSkipsACardNothingDates(t *testing.T) {
 
 func TestPromoteSkipsCardsThatAreNotFreshStandaloneWork(t *testing.T) {
 	f := promotable(t)
+	f.d.defaultBackend = jobBackend
+	f.enqueue("session", backlogColumn, "urgent", time.Now())
+	f.kaneo.labels["session"] = append(f.kaneo.labels["session"], "backend:session")
 	f.enqueue("manual", backlogColumn, "urgent", time.Now())
 	f.kaneo.labels["manual"] = append(f.kaneo.labels["manual"], manualLabel)
 	f.enqueue("unlabelled", backlogColumn, "urgent", time.Now())
@@ -446,7 +449,7 @@ func TestPromoteSkipsCardsThatAreNotFreshStandaloneWork(t *testing.T) {
 	f.promote(false)
 	f.wantColumns(map[string]string{
 		"fresh": authorColumn, "manual": backlogColumn, "unlabelled": backlogColumn, "foreign": backlogColumn,
-		"failed": backlogColumn, "parent": backlogColumn, "child": backlogColumn,
+		"failed": backlogColumn, "parent": backlogColumn, "child": backlogColumn, "session": backlogColumn,
 	})
 }
 

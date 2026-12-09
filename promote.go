@@ -159,9 +159,12 @@ func (d *dispatcher) idleBacklogs(ctx context.Context) ([]projectBacklog, *corev
 	if err != nil {
 		return nil, nil, err
 	}
+	if dispatchPaused(commands) {
+		return nil, nil, hold("dispatch paused")
+	}
 	for _, column := range slices.Sorted(maps.Keys(routes)) {
 		st := routes[column]
-		err := d.stageAvailable(commands, "", st.name())
+		err := d.stageAvailable(ctx, commands, "", st.name(), "")
 		if errors.Is(err, errPodBusy) {
 			return nil, nil, hold("%s stage holds an open command", st.name())
 		}
@@ -326,6 +329,9 @@ func (d *projectDispatcher) promotionCandidate(ctx context.Context, entry queued
 	// The same gate a launch passes: manual cards, unmet dependencies and
 	// workflow parents and children are not standalone work.
 	if err := d.workflowGate(ctx, c.ID); err != nil {
+		return queuedCard{}, err
+	}
+	if _, err := d.taskBackend(ctx, c.ID); err != nil {
 		return queuedCard{}, err
 	}
 	repo, ok, err := d.repoForTask(ctx, c.ID)
