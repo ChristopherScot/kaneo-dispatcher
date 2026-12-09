@@ -284,7 +284,7 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 		return cardResult{}, nil
 	}
 
-	if err := read.freshGate(ctx, c.ID); err != nil {
+	if err := read.settledGate(ctx, c.ID); err != nil {
 		return cardResult{}, err
 	}
 	work, err := read.taskWork(ctx, c.ID, st)
@@ -374,6 +374,9 @@ type taskActivity struct {
 	} `json:"eventData"`
 }
 
+// taskActivity is the one read behind taskWork and cardHistory. A pass
+// (workflowRead) keeps its own copy of this read, so a fold added here needs
+// a twin there or pass callers silently get the dispatcher's fresh read.
 func (d *dispatcher) taskActivity(ctx context.Context, id string) ([]taskActivity, error) {
 	var acts []taskActivity
 	err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts)

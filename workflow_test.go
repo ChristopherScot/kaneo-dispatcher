@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"path"
@@ -502,27 +501,16 @@ func (f *fixture) kaneoGETs() func() []string {
 // beforeGET runs mutate once, just before the first GET of path is answered:
 // a human changing the board while a pass is still reading it.
 func (f *fixture) beforeGET(path string, mutate func()) {
-	done := false
-	upstream := f.d.kaneoURL
+	var once sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !done && r.Method == http.MethodGet && r.URL.Path == path {
-			done = true
-			mutate()
+		if r.Method == http.MethodGet && r.URL.Path == path {
+			once.Do(func() {
+				f.kaneo.mu.Lock()
+				defer f.kaneo.mu.Unlock()
+				mutate()
+			})
 		}
-		req := r.Clone(r.Context())
-		req.RequestURI = ""
-		req.URL.Scheme, req.URL.Host = "http", strings.TrimPrefix(upstream, "http://")
-		resp, err := http.DefaultTransport.RoundTrip(req)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-		for k, v := range resp.Header {
-			w.Header()[k] = v
-		}
-		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, resp.Body)
+		f.kaneo.ServeHTTP(w, r)
 	}))
 	f.t.Cleanup(srv.Close)
 	f.d.kaneoURL = srv.URL
@@ -569,8 +557,8 @@ func TestUnchangedWorkflowSweepReadsEachFactOncePerCard(t *testing.T) {
 		name string
 		done int // siblings already Done and merged before the active child
 	}{
-		{"first child active", 0},
-		{"seven siblings done", 7},
+		{name: "first child active"},
+		{name: "seven siblings done", done: 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, children := eightChildWorkflow(t)
@@ -608,12 +596,12 @@ func TestStalePlanningFactsCannotAuthorizeWorkflowMove(t *testing.T) {
 		change       func(f *fixture)
 		want         error
 	}{
-		{"parent made manual", "/api/activity/parent", false, func(f *fixture) { f.kaneo.labels["parent"] = append(f.kaneo.labels["parent"], manualLabel) }, errWorkflowBlocked},
-		{"child made manual", "/api/activity/child-0", true, func(f *fixture) { f.kaneo.labels["child-0"] = append(f.kaneo.labels["child-0"], manualLabel) }, errWorkflowBlocked},
-		{"child dragged out of Backlog", "/api/label/task/child-0", true, func(f *fixture) {
+		{name: "parent made manual", during: "/api/activity/parent", change: func(f *fixture) { f.kaneo.labels["parent"] = append(f.kaneo.labels["parent"], manualLabel) }, want: errWorkflowBlocked},
+		{name: "child made manual", during: "/api/activity/child-0", activated: true, change: func(f *fixture) { f.kaneo.labels["child-0"] = append(f.kaneo.labels["child-0"], manualLabel) }, want: errWorkflowBlocked},
+		{name: "child dragged out of Backlog", during: "/api/label/task/child-0", activated: true, change: func(f *fixture) {
 			f.kaneo.tasks["child-0"]["status"] = authorColumn
 			f.kaneo.activity["child-0"] = []map[string]string{{"type": "status_changed", "createdAt": ago(0), "oldStatus": backlogColumn, "newStatus": authorColumn}}
-		}, errCardChanged},
+		}, want: errCardChanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, children := eightChildWorkflow(t)
@@ -645,14 +633,14 @@ func TestStaleSweepFactsCannotAuthorizeLaunch(t *testing.T) {
 		wantSkip string
 		wantWake bool
 	}{
-		{"manual label added", func(f *fixture) { f.kaneo.labels["child-0"] = append(f.kaneo.labels["child-0"], manualLabel) }, "requires manual", false},
-		{"detached from parent", func(f *fixture) {
+		{name: "manual label added", change: func(f *fixture) { f.kaneo.labels["child-0"] = append(f.kaneo.labels["child-0"], manualLabel) }, wantSkip: "requires manual"},
+		{name: "detached from parent", change: func(f *fixture) {
 			f.kaneo.relations = slices.DeleteFunc(f.kaneo.relations, func(r taskRelation) bool { return r.Target == "child-0" && r.Type == "subtask" })
-		}, "detached from parent", false},
-		{"card moved on", func(f *fixture) {
+		}, wantSkip: "detached from parent"},
+		{name: "card moved on", change: func(f *fixture) {
 			f.kaneo.tasks["child-0"]["status"] = strandedColumn
 			f.kaneo.activity["child-0"] = append(f.kaneo.activity["child-0"], map[string]string{"type": "status_changed", "createdAt": ago(0), "oldStatus": authorColumn, "newStatus": strandedColumn})
-		}, errCardChanged.Error(), true},
+		}, wantSkip: errCardChanged.Error(), wantWake: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, children := eightChildWorkflow(t)
@@ -660,7 +648,10 @@ func TestStaleSweepFactsCannotAuthorizeLaunch(t *testing.T) {
 			// The child's history is the last thing its planning pass reads.
 			f.beforeGET("/api/activity/child-0", func() { tc.change(f) })
 			s := f.reconcile(false)
-			if len(s.errors) != 0 || len(s.redispatched) != 0 || !slices.ContainsFunc(s.skipped, func(line string) bool { return strings.Contains(line, "child-0") && strings.Contains(line, tc.wantSkip) }) {
+			stopped := slices.ContainsFunc(s.skipped, func(line string) bool {
+				return strings.Contains(line, "child-0") && strings.Contains(line, tc.wantSkip)
+			})
+			if len(s.errors) != 0 || len(s.redispatched) != 0 || !stopped {
 				t.Fatalf("sweep did not stop the launch for %q: %+v", tc.wantSkip, s)
 			}
 			f.wantNoLaunch()

@@ -487,24 +487,31 @@ func (d *dispatcher) ownedRepository(ctx context.Context, repo string) (reposito
 }
 
 // repoForTask is the repo a card is for, as owner/name, from its
-// repo:<name> label. A label without an owner resolves under the default
-// one, the same way the scripts resolve it; this is the one place that
-// happens, so every later comparison and lookup sees the same string.
+// repo:<name> label.
 //
 // ok is false when the card does not carry exactly one repo: label. An
 // error is a lookup that failed, which is a different thing.
 func (d *dispatcher) repoForTask(ctx context.Context, id string) (repo string, ok bool, err error) {
 	repos, err := d.taskRepositories(ctx, id)
+	if err != nil {
+		return "", false, err
+	}
 	repo, ok = singleRepository(repos)
-	return repo, ok, err
+	return repo, ok, nil
 }
 
 func (d *dispatcher) taskRepositories(ctx context.Context, id string) ([]string, error) {
 	labels, err := d.taskLabels(ctx, id)
-	return d.repositories(labels), err
+	if err != nil {
+		return nil, err
+	}
+	return d.repositories(labels), nil
 }
 
-// repositories is every repo: label among labels, as owner/name.
+// repositories is every repo: label among labels, as owner/name. A label
+// without an owner resolves under the default one, the same way the scripts
+// resolve it; this is the one place that happens, so every later comparison
+// and lookup sees the same string.
 func (d *dispatcher) repositories(labels []string) []string {
 	var repos []string
 	for _, l := range labels {
@@ -529,6 +536,10 @@ func singleRepository(repos []string) (repo string, ok bool) {
 
 // taskLabels is every label name on a card. /api/label/task/{id}, not
 // /api/task/{id}: the task endpoint does not return labels at all.
+//
+// A pass (workflowRead) keeps its own copy of this read, so a check derived
+// from labels here needs a twin there or pass callers silently get the
+// dispatcher's fresh read.
 func (d *dispatcher) taskLabels(ctx context.Context, id string) ([]string, error) {
 	var labels []struct {
 		Name string `json:"name"`
