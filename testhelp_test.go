@@ -410,6 +410,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	shared := &dispatcher{
+		defaultBackend: sessionBackend,
 		reviewProfiles: profiles,
 		stateMaps:      workflowStore(t),
 		jobs:           f.cluster.BatchV1().Jobs(testNamespace),

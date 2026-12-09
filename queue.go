@@ -2,10 +2,14 @@ package main
 
 import (
 	"cmp"
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 type queuedCard struct {
@@ -62,7 +66,8 @@ func compareQueuedCards(a, b queuedCard) int {
 }
 
 // Unacknowledged commands reserve their stage across dispatcher restarts and overlapping replicas.
-func (d *dispatcher) stageAvailable(cm *corev1.ConfigMap, id, stage string) error {
+func (d *dispatcher) stageAvailable(ctx context.Context, cm *corev1.ConfigMap, id, stage, backend string) error {
+	var sessionPod string
 	for key := range cm.Data {
 		if key == id || !isCommandRecord(key) {
 			continue
@@ -81,6 +86,35 @@ func (d *dispatcher) stageAvailable(cm *corev1.ConfigMap, id, stage string) erro
 			return errPodBusy
 		}
 		if command.Phase == "issued" && time.Since(command.IssuedAt) < d.unclaimed {
+			return errPodBusy
+		}
+		// Jobs have no shared session-pod lock. A worker from another card
+		// can still own the slot after start or after its claim timer expires.
+		if command.Phase == "running" || command.Phase == "issued" {
+			err := d.checkWorkerJob(ctx, command, id != "")
+			if errors.Is(err, errWorkStarted) {
+				return errPodBusy
+			}
+			if err != nil {
+				return err
+			}
+			// A Job launch bypasses the session lock. Check it here if another
+			// card may be using it, including after a legacy record rewrite.
+			if backend == jobBackend && command.Backend == sessionBackend {
+				st, ok := sweeps(command.Column)
+				if !ok || st.name() != stage {
+					return fmt.Errorf("no session pod for %s command %s in %q", stage, command.ID, command.Column)
+				}
+				sessionPod = st.pod()
+			}
+		}
+	}
+	if sessionPod != "" {
+		busy, err := d.podIsBusy(ctx, sessionPod)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if busy {
 			return errPodBusy
 		}
 	}

@@ -89,6 +89,7 @@ type waker func(ctx context.Context) error
 // the Secret behind them changes, so a rotated credential reaches a
 // running pod by replacing it.
 type dispatcher struct {
+	defaultBackend string
 	operatorKeys   operatorKeys
 	owner          string                   // GitHub owner allowed for all worker stages
 	branchPrefix   string                   // a stage branches from the task id; the sweep looks it up
@@ -166,6 +167,10 @@ func fromEnv() (*dispatcher, error) {
 	if err != nil || minRemaining < 0 || minRemaining >= 1 {
 		return nil, fmt.Errorf("AUTOPROMOTE_MIN_REMAINING must be a fraction in [0, 1)")
 	}
+	backend := envOr("KANEO_DEFAULT_BACKEND", sessionBackend)
+	if backend != sessionBackend && backend != jobBackend {
+		return nil, fmt.Errorf("KANEO_DEFAULT_BACKEND must be session or job, got %q", backend)
+	}
 	pods, err := newPodClient(envOr("DISPATCH_NS", "claude-pods"))
 	if err != nil {
 		return nil, err
@@ -174,6 +179,7 @@ func fromEnv() (*dispatcher, error) {
 		// Same defaults and same variables as pod-common.sh, so a short
 		// repo: label and a branch name resolve the same way here as in
 		// the scripts.
+		defaultBackend: backend,
 		owner:          envOr("NIGHTLY_OWNER", "ChristopherScot"),
 		branchPrefix:   envOr("KANEO_BRANCH_PREFIX", "fix/"),
 		projects:       projects,
@@ -322,7 +328,14 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	if err != nil {
 		return err
 	}
-	previous, err := d.lastCommand(ctx, c.ID)
+	cm, err := d.commandStore(ctx)
+	if err != nil {
+		return err
+	}
+	if dispatchPaused(cm) {
+		return blocked("dispatch paused")
+	}
+	previous, err := readCommand(cm, c.ID)
 	if err != nil {
 		return err
 	}

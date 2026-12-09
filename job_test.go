@@ -162,11 +162,14 @@ func TestJobIsNotPreparedOnAMutableTagOrAnUnlabelableTask(t *testing.T) {
 
 func TestBackendLabelSelectsTheBackend(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		labels []string
-		want   string
-		refuse string
+		name       string
+		jobDefault bool
+		labels     []string
+		want       string
+		refuse     string
 	}{
+		{name: "JobDefault", jobDefault: true, want: jobBackend},
+		{name: "NoSessionAfterCutover", jobDefault: true, labels: []string{"backend:session"}, refuse: "conflicts with the deployment"},
 		{name: "Default", labels: []string{"repo:testrepo"}, want: sessionBackend},
 		{name: "Job", labels: []string{"repo:testrepo", "backend:job"}, want: jobBackend},
 		{name: "Session", labels: []string{"backend:session"}, want: sessionBackend},
@@ -176,6 +179,9 @@ func TestBackendLabelSelectsTheBackend(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
+			if tc.jobDefault {
+				f.d.defaultBackend = jobBackend
+			}
 			f.kaneo.labels["t1"] = tc.labels
 			got, err := f.d.taskBackend(t.Context(), "t1")
 			if tc.refuse != "" {
@@ -496,5 +502,135 @@ func (f *fixture) finishJobDelete(name string) {
 	f.t.Helper()
 	if err := f.cluster.Tracker().Delete(batchv1.SchemeGroupVersion.WithResource("jobs"), testNamespace, name); err != nil {
 		f.t.Fatal(err)
+	}
+}
+
+// Exercise the cutover barrier at the write, after all launch preflight has
+// passed. The paused dispatcher must still accept an existing worker's result.
+func TestPauseWhileIssuingThenResumeOnJobsAndRollBack(t *testing.T) {
+	ctx := t.Context()
+	f := newFixture(t)
+	f.enqueue("t1", authorColumn, "high", time.Now().Add(-time.Hour))
+	f.signed("/", move("t1", authorColumn))
+	original, err := f.d.lastCommand(ctx, "t1")
+	if err != nil || original == nil || original.Backend != sessionBackend {
+		t.Fatalf("session command: %+v, %v", original, err)
+	}
+	if got := reportTo(t, f, original, "author-started"); got != 200 {
+		t.Fatalf("start: %d", got)
+	}
+	store := f.d.stateMaps
+	setPause := func(paused bool) {
+		t.Helper()
+		cm, err := store.Get(ctx, commandMap, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if paused {
+			cm.Annotations = map[string]string{pauseAnnotation: "operator"}
+		} else {
+			delete(cm.Annotations, pauseAnnotation)
+		}
+		if _, err = store.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.enqueue("next", authorColumn, "urgent", time.Now().Add(-time.Hour))
+	raced := false
+	f.d.stateMaps = commandStoreHook{store, func(cm *corev1.ConfigMap) error {
+		if !raced && cm.Data["next"] != "" {
+			raced = true
+			setPause(true)
+		}
+		return nil // the real resourceVersion precondition now rejects this update
+	}}
+	f.reconcile(false)
+	if !raced {
+		t.Fatal("reservation did not race pause")
+	}
+	if got := reportTo(t, f, original, "author-succeeded"); got != 200 {
+		t.Fatalf("paused worker completion: %d", got)
+	}
+	f.reconcile(false)
+	after, err := f.d.lastCommand(ctx, "next")
+	if err != nil || after != nil || len(f.pods.launches()) != 1 {
+		t.Fatalf("new work while paused: %+v, %v", after, err)
+	}
+	// A replacement deployment reads the Job default but shares the pause.
+	f.d.defaultBackend = jobBackend
+	f.reconcile(false)
+	if len(f.workerJobs()) != 0 {
+		t.Fatal("rollout opened admission")
+	}
+	setPause(false)
+	f.reconcile(false)
+	next, err := f.d.lastCommand(ctx, "next")
+	if err != nil || next == nil || next.Backend != jobBackend || len(f.workerJobs()) == 0 {
+		t.Fatalf("default Job command: %+v, %v", next, err)
+	}
+	setPause(true)
+	f.d.defaultBackend = sessionBackend
+	// Existing Job records retain their original backend during rollback.
+	still, err := f.d.lastCommand(ctx, "next")
+	if err != nil || still.Backend != jobBackend {
+		t.Fatalf("rollback rewrote attempt: %+v, %v", still, err)
+	}
+	setPause(false)
+	f.enqueue("rollback", "mergeable", "urgent", time.Now().Add(-time.Hour))
+	f.signed("/", move("rollback", "mergeable"))
+	rolled, err := f.d.lastCommand(ctx, "rollback")
+	if err != nil || rolled == nil || rolled.Backend != sessionBackend {
+		t.Fatalf("rollback command: %+v, %v", rolled, err)
+	}
+}
+
+func TestStartedJobReservesItsStageAcrossTickets(t *testing.T) {
+	f := newFixture(t)
+	f.d.defaultBackend = jobBackend
+	f.enqueue("t1", authorColumn, "low", time.Now().Add(-time.Hour))
+	f.reconcile(false)
+	first, err := f.d.lastCommand(t.Context(), "t1")
+	if err != nil || first == nil {
+		t.Fatalf("first command: %v %v", first, err)
+	}
+	if got := reportTo(t, f, first, "author-started"); got != 200 {
+		t.Fatalf("start %d", got)
+	}
+	f.enqueue("second", authorColumn, "urgent", time.Now().Add(-time.Hour))
+	f.signed("/", move("second", authorColumn))
+	if len(f.workerJobs()) != 1 {
+		t.Fatal("second card started while the first Job held the author stage")
+	}
+	if got := reportTo(t, f, first, "author-succeeded"); got != 200 {
+		t.Fatalf("finish %d", got)
+	}
+	second, err := f.d.lastCommand(t.Context(), "second")
+	if err != nil || second == nil || second.Backend != jobBackend || second.Phase != "issued" {
+		t.Fatalf("second: %+v, %v", second, err)
+	}
+}
+
+func TestJobAdmissionWaitsForAnotherCardsSessionLock(t *testing.T) {
+	f := newFixture(t)
+	f.enqueue("t1", authorColumn, "low", time.Now().Add(-time.Hour))
+	f.reconcile(false)
+	first, err := f.d.lastCommand(t.Context(), "t1")
+	if err != nil || first == nil || reportTo(t, f, first, "author-started") != 200 {
+		t.Fatalf("start session: %+v, %v", first, err)
+	}
+	f.pods.busy = true
+	f.enqueue("second", authorColumn, "urgent", time.Now().Add(-time.Hour))
+	f.kaneo.labels["second"] = append(f.kaneo.labels["second"], "backend:job")
+	f.reconcile(false)
+	if jobs := f.workerJobs(); len(jobs) != 0 {
+		t.Fatalf("started Jobs alongside the session: %v", jobs)
+	}
+	f.pods.busy = false
+	if got := reportTo(t, f, first, "author-succeeded"); got != 200 {
+		t.Fatalf("finish session: %d", got)
+	}
+	second, err := f.d.lastCommand(t.Context(), "second")
+	if err != nil || second == nil || second.Backend != jobBackend || len(f.workerJobs()) != 1 {
+		t.Fatalf("next Job: %+v, %v", second, err)
 	}
 }
