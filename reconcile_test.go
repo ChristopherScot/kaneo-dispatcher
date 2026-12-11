@@ -351,7 +351,7 @@ func TestBusySweepIsNotCountedAsDispatched(t *testing.T) {
 }
 
 func TestMergedCompletionGuards(t *testing.T) {
-	for _, mode := range []string{"fresh", "dry", "moved", "other-project", "missing-done", "put-fails", "newer-open", "fork"} {
+	for _, mode := range []string{"fresh", "dry", "moved", "made-manual", "other-project", "missing-done", "put-fails", "newer-open", "fork"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newFixture(t)
 			f.stale("in-progress")
@@ -365,6 +365,8 @@ func TestMergedCompletionGuards(t *testing.T) {
 				f.moved("t1", time.Minute)
 			case "moved":
 				f.kaneo.tasks["t1"]["status"] = "backlog"
+			case "made-manual":
+				f.beforeGET("/api/activity/t1", func() { f.kaneo.labels["t1"] = append(f.kaneo.labels["t1"], manualLabel) })
 			case "other-project":
 				f.kaneo.tasks["t1"]["projectId"] = "elsewhere"
 			case "missing-done":

@@ -346,6 +346,7 @@ func TestWebhookAcceptsAnyPath(t *testing.T) {
 
 func TestNonzeroLaunchIsAnError(t *testing.T) {
 	f := newFixture(t)
+	f.kaneo.labels["t1"] = []string{"repo:testrepo"}
 	f.kaneo.tasks["t1"] = map[string]any{"id": "t1", "projectId": "proj", "status": authorColumn}
 	f.d.exec = func(ctx context.Context, pod string, argv []string) (int, error) {
 		if argv[2] == launchLine {
@@ -359,16 +360,19 @@ func TestNonzeroLaunchIsAnError(t *testing.T) {
 }
 
 func TestWorkChangedDuringWakeDoesNotLaunch(t *testing.T) {
-	for _, change := range []string{"moved", "started"} {
+	for _, change := range []string{"moved", "started", "backend changed"} {
 		t.Run(change, func(t *testing.T) {
 			f := newFixture(t)
 			f.kaneo.labels["t1"] = []string{"repo:testrepo"}
 			f.d.wake = func(context.Context) error {
 				f.kaneo.mu.Lock()
 				defer f.kaneo.mu.Unlock()
-				if change == "moved" {
+				switch change {
+				case "moved":
 					f.kaneo.tasks["t1"]["status"] = "backlog"
-				} else {
+				case "backend changed":
+					f.kaneo.labels["t1"] = append(f.kaneo.labels["t1"], "backend:job")
+				case "started":
 					f.kaneo.activity["t1"] = []map[string]string{{"type": "comment", "content": "Work started: stage-author", "createdAt": ago(time.Minute)}}
 				}
 				return nil

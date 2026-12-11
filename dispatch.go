@@ -312,6 +312,27 @@ var (
 	errWorkStarted = errors.New("a previous attempt still reserves this stage")
 )
 
+// stageBackend validates the queued repository and selects the backend from
+// the same label read that passed the manual gate.
+func (d *projectDispatcher) stageBackend(ctx context.Context, id, repo string) (string, error) {
+	check := d.readWorkflow()
+	if err := check.settledGate(ctx, id); err != nil {
+		return "", err
+	}
+	sameRepo, err := check.taskInRepository(ctx, id, repo)
+	if err != nil {
+		return "", err
+	}
+	if !sameRepo {
+		return "", errCardChanged
+	}
+	labels, err := check.taskLabels(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	return d.backendFromLabels(labels)
+}
+
 // runStage is one attempt at a card's stage, from either entry path: the
 // gates, the backend the card selects, the card re-read, the command, and
 // the launch on that backend. The session backend wakes the stage's pod and
@@ -321,10 +342,7 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	if err := d.requireRepository(repo); err != nil {
 		return err
 	}
-	if err := d.workflowGate(ctx, c.ID); err != nil {
-		return err
-	}
-	backend, err := d.taskBackend(ctx, c.ID)
+	backend, err := d.stageBackend(ctx, c.ID, repo)
 	if err != nil {
 		return err
 	}
@@ -384,9 +402,6 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	}
 	if !work.startedAt.IsZero() && time.Since(work.startedAt) < d.stale {
 		return errWorkStarted
-	}
-	if err := d.workflowGate(ctx, c.ID); err != nil {
-		return err
 	}
 	if probePod {
 		busy, err := d.podIsBusy(ctx, st.pod())

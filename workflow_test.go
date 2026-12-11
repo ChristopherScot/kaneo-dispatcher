@@ -607,6 +607,27 @@ func TestStalePlanningFactsCannotAuthorizeWorkflowMove(t *testing.T) {
 			want:   errWorkflowBlocked,
 		},
 		{
+			name: "started parent made manual before child move", during: "/api/label/task/child-0", activated: true,
+			change: func(f *fixture) { f.kaneo.labels["parent"] = append(f.kaneo.labels["parent"], manualLabel) },
+			want:   errWorkflowBlocked,
+		},
+		{
+			name: "started parent paused before child move", during: "/api/label/task/child-0", activated: true,
+			change: func(f *fixture) { f.kaneo.tasks["parent"]["status"] = backlogColumn },
+			want:   errWorkflowBlocked,
+		},
+		{
+			name: "child detached before child move", during: "/api/label/task/child-0", activated: true,
+			change: func(f *fixture) {
+				f.kaneo.relations = slices.DeleteFunc(f.kaneo.relations, func(r taskRelation) bool { return r.Type == "subtask" && r.Source == "parent" && r.Target == "child-0" })
+			},
+			want: errWorkflowBlocked,
+		},
+		{
+			name: "started parent blocked before child move", during: "/api/label/task/child-0", activated: true,
+			change: addUnfinishedBlocker("parent"), want: errWorkflowBlocked,
+		},
+		{
 			name:      "child made manual",
 			during:    "/api/activity/child-0",
 			activated: true,
@@ -684,6 +705,11 @@ func TestStaleSweepFactsCannotAuthorizeLaunch(t *testing.T) {
 		wantSkip string
 		wantWake bool
 	}{
+		{
+			name:     "repository changed",
+			change:   func(f *fixture) { f.kaneo.labels["child-0"] = []string{"repo:other"} },
+			wantSkip: errCardChanged.Error(),
+		},
 		{
 			name:     "manual label added",
 			change:   func(f *fixture) { f.kaneo.labels["child-0"] = append(f.kaneo.labels["child-0"], manualLabel) },

@@ -241,17 +241,7 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 		return cardResult{}, err
 	}
 	if pr != nil {
-		if err := read.requireYieldedDependency(ctx, c.ID); err != nil {
-			return cardResult{}, err
-		}
-		verified, err := d.mergeVerified(ctx, c.ID, pr.Number)
-		if err != nil {
-			return cardResult{}, err
-		}
-		if !verified {
-			return cardResult{skipped, c.name() + ": commanded merge is awaiting verification or recovery"}, nil
-		}
-		changed, err := d.completeMergedTask(ctx, c.ID, column, b, dryRun)
+		changed, err := d.completeMergedTask(ctx, c.ID, column, repo, pr.Number, b, dryRun)
 		if err != nil {
 			return cardResult{}, err
 		}
@@ -520,7 +510,9 @@ func (d *dispatcher) taskPullRequest(ctx context.Context, repo, id string) (*pul
 // Kaneo requires a full task PUT. Re-read first, preserve its fields, strip
 // nulls as required by the API, and verify the result. There is no conditional
 // update support, so a concurrent edit between GET and PUT remains possible.
-func (d *projectDispatcher) completeMergedTask(ctx context.Context, id, column string, b board, dry bool) (bool, error) {
+func (d *projectDispatcher) completeMergedTask(ctx context.Context, id, column, repo string, prNumber int, b board, dry bool) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	done := 0
 	for _, col := range b.Data.Columns {
 		if col.Slug == "done" {
@@ -534,5 +526,41 @@ func (d *projectDispatcher) completeMergedTask(ctx context.Context, id, column s
 	if err != nil {
 		return false, err
 	}
-	return d.moveTicket(ctx, id, column, "merge-observed", work.enteredAt, dry)
+	// Planning established that this PR merged. Recheck the board facts
+	// that tie it to this card before claiming the completion.
+	check := d.readWorkflow()
+	_, parent, err := check.parentChildren(ctx, id)
+	if err != nil || parent {
+		return false, err
+	}
+	manual, err := check.manualTask(ctx, id)
+	if err != nil || manual {
+		return false, err
+	}
+	sameRepo, err := check.taskInRepository(ctx, id, repo)
+	if err != nil || !sameRepo {
+		return false, err
+	}
+	if err := check.requireYieldedDependency(ctx, id); err != nil {
+		return false, err
+	}
+	currentPR, err := check.mergedWork(ctx, id)
+	if err != nil || currentPR == nil || currentPR.Number != prNumber {
+		return false, err
+	}
+	verified, err := d.mergeVerified(ctx, id, prNumber)
+	if err != nil {
+		return false, err
+	}
+	if !verified {
+		return false, blocked("commanded merge is awaiting verification or recovery")
+	}
+	move, err := d.prepareMove(ctx, id, column, "merge-observed", work.enteredAt)
+	if err != nil {
+		return false, err
+	}
+	if !check.fresh() {
+		return false, errKaneoObservationChanged
+	}
+	return d.applyMove(ctx, move, dry)
 }

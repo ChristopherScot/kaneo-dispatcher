@@ -678,13 +678,37 @@ func nextWorkflow(ctx context.Context, state workflow, seen workflowObservation)
 	}
 }
 
+// parentOrder checks the parent and derives the child order from the board.
+// Planning and the final check before a move use the same eligibility rules.
+func (r *workflowRead) parentOrder(ctx context.Context, id string, children []string) (workflowTask, []string, error) {
+	parent, err := r.workflowParentTask(ctx, id)
+	if err != nil {
+		return parent, nil, err
+	}
+	if parent.Status != authorColumn && parent.Status != strandedColumn {
+		return parent, nil, blocked("parent %s is paused in %s", id, parent.Status)
+	}
+	if err := r.dependenciesReady(ctx, id); err != nil {
+		return parent, nil, err
+	}
+	rels, err := r.relations(ctx, id)
+	if err != nil {
+		return parent, nil, err
+	}
+	if !slices.Equal(relationChildren(rels, id), children) {
+		return parent, nil, blocked("parent %s relations changed", id)
+	}
+	order, err := r.workflowOrder(ctx, id, children)
+	return parent, order, err
+}
+
 // workflowParent runs state-only transitions until it holds or performs the
 // child activation/final completion. Every iteration rereads durable state;
 // retries and overlapping replicas use exactly the same transition table.
 //
 // The pass it runs on is reset in place after every board write and after a
 // rate-limit wait. Before a write the manual label, status and column visit
-// are re-read, and so is the moved task's dependency closure (#38).
+// are re-read, along with the dependencies and the parent plan authorizing the move.
 func (r *workflowRead) workflowParent(ctx context.Context, id string, children []string, dry bool) (cardResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -692,25 +716,7 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 	children = slices.Clone(children)
 	slices.Sort(children)
 	for {
-		parent, err := r.workflowParentTask(ctx, id)
-		if err != nil {
-			return result, err
-		}
-		if parent.Status != authorColumn && parent.Status != strandedColumn {
-			return result, blocked("parent %s is paused in %s", id, parent.Status)
-		}
-		if err := r.dependenciesReady(ctx, id); err != nil {
-			return result, err
-		}
-		// Each board write starts a fresh validation pass.
-		rels, err := r.relations(ctx, id)
-		if err != nil {
-			return result, err
-		}
-		if !slices.Equal(relationChildren(rels, id), children) {
-			return result, blocked("parent %s relations changed", id)
-		}
-		order, err := r.workflowOrder(ctx, id, children)
+		parent, order, err := r.parentOrder(ctx, id, children)
 		if err != nil {
 			return result, err
 		}
@@ -775,24 +781,29 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 		if !decision.Changed {
 			return result, nil
 		}
-		if decision.Move != nil {
-			// The planning pass may have read labels and relations a while
-			// ago; a board write needs the manual gate and the dependency
-			// closure as they stand now.
+		var prepared *ticketMove
+		if move := decision.Move; move != nil {
 			check := r.revalidation()
-			manual, err := check.manualTask(ctx, decision.Move.Task)
+			manual, err := check.manualTask(ctx, move.Task)
 			if err != nil {
 				return result, err
 			}
 			if manual {
-				return result, blocked("%s requires manual work/approval (%s)", decision.Move.Task, manualLabel)
+				return result, blocked("%s requires manual work/approval (%s)", move.Task, manualLabel)
 			}
-			if err := check.dependenciesReady(ctx, decision.Move.Task); err != nil {
+			if err := check.dependenciesReady(ctx, move.Task); err != nil {
 				return result, err
 			}
-		}
-		var prepared *ticketMove
-		if move := decision.Move; move != nil {
+			currentParent, currentOrder, err := check.parentOrder(ctx, id, children)
+			if err != nil {
+				return result, err
+			}
+			if currentParent.Status != seen.ParentStatus {
+				return result, errCardChanged
+			}
+			if err := check.checkWorkflowPlan(ctx, state, currentOrder); err != nil {
+				return result, err
+			}
 			event := "child-queued"
 			if move.Task == id {
 				event = "parent-started"
@@ -843,9 +854,8 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 	}
 }
 
-// workflowGate is used both before waking and immediately before launching.
-// It also applies to direct child drags, so a webhook cannot bypass the queue.
-// It reads everything anew; a planning pass calls settledGate on itself.
+// workflowGate checks eligibility from a fresh pass. Stage admission uses
+// settledGate on its own pass to reuse the same labels for routing.
 func (d *projectDispatcher) workflowGate(ctx context.Context, id string) error {
 	return d.readWorkflow().settledGate(ctx, id)
 }
