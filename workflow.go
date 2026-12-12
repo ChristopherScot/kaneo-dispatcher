@@ -678,28 +678,26 @@ func nextWorkflow(ctx context.Context, state workflow, seen workflowObservation)
 	}
 }
 
-// parentOrder checks the parent and derives the child order from the board.
-// Planning and the final check before a move use the same eligibility rules.
-func (r *workflowRead) parentOrder(ctx context.Context, id string, children []string) (workflowTask, []string, error) {
+// eligibleParent checks the parent and its direct child membership.
+func (r *workflowRead) eligibleParent(ctx context.Context, id string, children []string) (workflowTask, error) {
 	parent, err := r.workflowParentTask(ctx, id)
 	if err != nil {
-		return parent, nil, err
+		return parent, err
 	}
 	if parent.Status != authorColumn && parent.Status != strandedColumn {
-		return parent, nil, blocked("parent %s is paused in %s", id, parent.Status)
+		return parent, blocked("parent %s is paused in %s", id, parent.Status)
 	}
 	if err := r.dependenciesReady(ctx, id); err != nil {
-		return parent, nil, err
+		return parent, err
 	}
 	rels, err := r.relations(ctx, id)
 	if err != nil {
-		return parent, nil, err
+		return parent, err
 	}
 	if !slices.Equal(relationChildren(rels, id), children) {
-		return parent, nil, blocked("parent %s relations changed", id)
+		return parent, blocked("parent %s relations changed", id)
 	}
-	order, err := r.workflowOrder(ctx, id, children)
-	return parent, order, err
+	return parent, nil
 }
 
 // workflowParent runs state-only transitions until it holds or performs the
@@ -716,7 +714,7 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 	children = slices.Clone(children)
 	slices.Sort(children)
 	for {
-		parent, order, err := r.parentOrder(ctx, id, children)
+		parent, err := r.eligibleParent(ctx, id, children)
 		if err != nil {
 			return result, err
 		}
@@ -725,13 +723,17 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 			return result, err
 		}
 		newPlan := state == nil
+		startingParent := newPlan && parent.Status == authorColumn
 		if newPlan {
-			state = &workflow{Order: order, Phase: readyChild}
+			state = &workflow{Phase: readyChild}
+			if !startingParent {
+				state.Order, err = r.workflowOrder(ctx, id, children)
+				if err != nil {
+					return result, err
+				}
+			}
 		}
-		if err := r.checkWorkflowPlan(ctx, state, order); err != nil {
-			return result, err
-		}
-		order = state.Order
+		order := state.Order
 		seen := workflowObservation{ParentID: id, ParentStatus: parent.Status}
 		work, err := r.taskWork(ctx, id, r.flow.routes()[authorColumn])
 		if err != nil {
@@ -778,9 +780,10 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 		if err != nil {
 			return result, err
 		}
-		if !decision.Changed {
-			return result, nil
-		}
+		// Check the whole plan once, at the point where it authorizes this
+		// decision. A parent-start decision needs only the parent's visit;
+		// its durable order is derived below from fresh pre-claim reads.
+		plan := r
 		var prepared *ticketMove
 		if move := decision.Move; move != nil {
 			check := r.revalidation()
@@ -794,16 +797,41 @@ func (r *workflowRead) workflowParent(ctx context.Context, id string, children [
 			if err := check.dependenciesReady(ctx, move.Task); err != nil {
 				return result, err
 			}
-			currentParent, currentOrder, err := check.parentOrder(ctx, id, children)
+			currentParent, err := check.eligibleParent(ctx, id, children)
 			if err != nil {
 				return result, err
 			}
 			if currentParent.Status != seen.ParentStatus {
 				return result, errCardChanged
 			}
-			if err := check.checkWorkflowPlan(ctx, state, currentOrder); err != nil {
+			plan = check
+		}
+		// A resolved intent only clears the record of a previous PUT. The
+		// next iteration checks the plan before advancing or writing again.
+		if state.Pending == nil {
+			currentOrder, err := plan.workflowOrder(ctx, id, children)
+			if err != nil {
 				return result, err
 			}
+			if startingParent {
+				if len(currentOrder) == 0 {
+					return result, blocked("parent %s has no subtasks", id)
+				}
+				first, err := plan.cardHistory(ctx, currentOrder[0])
+				if err != nil {
+					return result, err
+				}
+				state.Order, state.BacklogSince = currentOrder, first.enteredAt
+				decision.State.Order, decision.State.BacklogSince = state.Order, state.BacklogSince
+			}
+			if err := plan.checkWorkflowPlan(ctx, state, currentOrder); err != nil {
+				return result, err
+			}
+		}
+		if !decision.Changed {
+			return result, nil
+		}
+		if move := decision.Move; move != nil {
 			event := "child-queued"
 			if move.Task == id {
 				event = "parent-started"

@@ -437,14 +437,14 @@ func TestUncertainWorkflowMoveRequiresObservedRecovery(t *testing.T) {
 	}
 }
 
-// eightChildWorkflow is a parent in To Do with eight Backlog children, each
+// chainedWorkflow is a parent in To Do with Backlog children, each
 // blocked by the previous one.
-func eightChildWorkflow(t *testing.T) (*fixture, []string) {
+func chainedWorkflow(t *testing.T, size int) (*fixture, []string) {
 	t.Helper()
 	f := workflowFixture(t)
 	f.kaneo.relations = nil
 	var children []string
-	for i := range 8 {
+	for i := range size {
 		id := fmt.Sprintf("child-%d", i)
 		children = append(children, id)
 		f.kaneo.tasks[id] = map[string]any{"id": id, "projectId": "proj", "status": "backlog", "number": i + 1}
@@ -539,18 +539,22 @@ func repeated(paths []string) []string {
 // first child could be queued. Keep the budget on the complete activation,
 // including the fresh validation after moving the parent.
 func TestWorkflowActivationRequestBudget(t *testing.T) {
-	f, children := eightChildWorkflow(t)
-	_, err := f.d.readWorkflow().workflowParent(t.Context(), "parent", children, false)
-	if err != nil {
-		t.Fatal(err)
+	for _, size := range []int{8, 9, 10} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			f, children := chainedWorkflow(t, size)
+			_, err := f.d.readWorkflow().workflowParent(t.Context(), "parent", children, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f.kaneo.tasks[children[0]]["status"] != "to-do" || f.kaneo.tasks[children[1]]["status"] != "backlog" {
+				t.Fatal("did not activate only the first child")
+			}
+			if f.kaneo.hits > 70 {
+				t.Fatalf("activation used %d Kaneo requests; want at most 70 to leave room in the shared 100-request window", f.kaneo.hits)
+			}
+			t.Logf("%d-child activation: %d Kaneo requests", size, f.kaneo.hits)
+		})
 	}
-	if f.kaneo.tasks[children[0]]["status"] != "to-do" || f.kaneo.tasks[children[1]]["status"] != "backlog" {
-		t.Fatal("did not activate only the first child")
-	}
-	if f.kaneo.hits >= 100 {
-		t.Fatalf("activation used %d Kaneo requests; exhausts the real 100-request window", f.kaneo.hits)
-	}
-	t.Logf("eight-child activation: %d Kaneo requests", f.kaneo.hits)
 }
 
 // Reconciling an unchanged workflow reads each board fact once per card: the
@@ -565,7 +569,7 @@ func TestUnchangedWorkflowSweepReadsEachFactOncePerCard(t *testing.T) {
 		{name: "seven siblings done", done: 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, children := eightChildWorkflow(t)
+			f, children := chainedWorkflow(t, 8)
 			for _, id := range children[:tc.done] {
 				f.mergeTask(id, "main")
 			}
@@ -600,6 +604,11 @@ func TestStalePlanningFactsCannotAuthorizeWorkflowMove(t *testing.T) {
 		change       func(f *fixture)
 		want         error
 	}{
+		{
+			name: "later sibling moved before initial order was saved", during: "/api/activity/parent",
+			change: func(f *fixture) { f.kaneo.tasks["child-1"]["status"] = strandedColumn },
+			want:   errWorkflowBlocked,
+		},
 		{
 			name:   "parent made manual",
 			during: "/api/activity/parent",
@@ -666,7 +675,7 @@ func TestStalePlanningFactsCannotAuthorizeWorkflowMove(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, children := eightChildWorkflow(t)
+			f, children := chainedWorkflow(t, 8)
 			if tc.activated {
 				f.kaneo.tasks["parent"]["status"] = strandedColumn
 				cm, _, err := loadWorkflow(t.Context(), f.d.stateMaps, "parent")
@@ -733,7 +742,7 @@ func TestStaleSweepFactsCannotAuthorizeLaunch(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, children := eightChildWorkflow(t)
+			f, children := chainedWorkflow(t, 8)
 			f.activeChild(children, 0, 20*time.Minute)
 			// The child's history is the last thing its planning pass reads.
 			f.beforeGET("/api/activity/child-0", func() { tc.change(f) })
