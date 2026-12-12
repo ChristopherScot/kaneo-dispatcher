@@ -312,6 +312,27 @@ var (
 	errWorkStarted = errors.New("a previous attempt still reserves this stage")
 )
 
+// stageBackend validates the queued repository and selects the backend from
+// the same label read that passed the manual gate.
+func (d *projectDispatcher) stageBackend(ctx context.Context, id, repo string) (string, error) {
+	check := d.readWorkflow()
+	if err := check.settledGate(ctx, id); err != nil {
+		return "", err
+	}
+	sameRepo, err := check.taskInRepository(ctx, id, repo)
+	if err != nil {
+		return "", err
+	}
+	if !sameRepo {
+		return "", errCardChanged
+	}
+	labels, err := check.taskLabels(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	return d.backendFromLabels(labels)
+}
+
 // runStage is one attempt at a card's stage, from either entry path: the
 // gates, the backend the card selects, the card re-read, the command, and
 // the launch on that backend. The session backend wakes the stage's pod and
@@ -321,10 +342,7 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	if err := d.requireRepository(repo); err != nil {
 		return err
 	}
-	if err := d.workflowGate(ctx, c.ID); err != nil {
-		return err
-	}
-	backend, err := d.taskBackend(ctx, c.ID)
+	backend, err := d.stageBackend(ctx, c.ID, repo)
 	if err != nil {
 		return err
 	}
@@ -384,9 +402,6 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	}
 	if !work.startedAt.IsZero() && time.Since(work.startedAt) < d.stale {
 		return errWorkStarted
-	}
-	if err := d.workflowGate(ctx, c.ID); err != nil {
-		return err
 	}
 	if probePod {
 		busy, err := d.podIsBusy(ctx, st.pod())
@@ -487,18 +502,15 @@ func (d *dispatcher) ownedRepository(ctx context.Context, repo string) (reposito
 }
 
 // repoForTask is the repo a card is for, as owner/name, from its
-// repo:<name> label. A label without an owner resolves under the default
-// one, the same way the scripts resolve it; this is the one place that
-// happens, so every later comparison and lookup sees the same string.
-//
-// ok is false when the card does not carry exactly one repo: label. An
-// error is a lookup that failed, which is a different thing.
+// repo:<name> label. An error is a lookup that failed, which is a different
+// thing from ok being false.
 func (d *dispatcher) repoForTask(ctx context.Context, id string) (repo string, ok bool, err error) {
 	repos, err := d.taskRepositories(ctx, id)
-	if err != nil || len(repos) != 1 {
+	if err != nil {
 		return "", false, err
 	}
-	return repos[0], true, nil
+	repo, ok = singleRepository(repos)
+	return repo, ok, nil
 }
 
 func (d *dispatcher) taskRepositories(ctx context.Context, id string) ([]string, error) {
@@ -506,6 +518,14 @@ func (d *dispatcher) taskRepositories(ctx context.Context, id string) ([]string,
 	if err != nil {
 		return nil, err
 	}
+	return d.repositories(labels), nil
+}
+
+// repositories is every repo: label among labels, as owner/name. A label
+// without an owner resolves under the default one, the same way the scripts
+// resolve it; this is the one place that happens, so every later comparison
+// and lookup sees the same string.
+func (d *dispatcher) repositories(labels []string) []string {
 	var repos []string
 	for _, l := range labels {
 		if r, found := strings.CutPrefix(l, "repo:"); found {
@@ -515,11 +535,21 @@ func (d *dispatcher) taskRepositories(ctx context.Context, id string) ([]string,
 			repos = append(repos, r)
 		}
 	}
-	return repos, nil
+	return repos
+}
+
+// singleRepository is the one repository a card is for, or ok false when the
+// card carries no repo: label or more than one.
+func singleRepository(repos []string) (repo string, ok bool) {
+	if len(repos) != 1 {
+		return "", false
+	}
+	return repos[0], true
 }
 
 // taskLabels is every label name on a card. /api/label/task/{id}, not
 // /api/task/{id}: the task endpoint does not return labels at all.
+// A pass caches this read; see workflowRead.
 func (d *dispatcher) taskLabels(ctx context.Context, id string) ([]string, error) {
 	var labels []struct {
 		Name string `json:"name"`

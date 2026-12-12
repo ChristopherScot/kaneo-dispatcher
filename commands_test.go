@@ -300,7 +300,7 @@ func TestRevertIntentSurvivesLostOutcome(t *testing.T) {
 	}
 	// The pod may now revert and die before reporting. Persisted intent alone
 	// must prevent the original merge from satisfying either completion gate.
-	if merged, err := f.d.mergedWork(t.Context(), "t1"); err != nil || merged != nil {
+	if merged, err := f.d.readWorkflow().mergedWork(t.Context(), "t1"); err != nil || merged != nil {
 		t.Fatalf("invalidated merge accepted: %+v %v", merged, err)
 	}
 	f.kaneo.tasks["t1"]["status"] = "done"
@@ -440,7 +440,7 @@ func TestWorkerAcceptanceRefreshesWorkflowAfterWait(t *testing.T) {
 	f := workflowFixture(t)
 	f.stale("to-do")
 	f.kaneo.relations = []taskRelation{{"parent", "t1", "subtask"}}
-	if _, err := f.d.workflowParent(t.Context(), "parent", []string{"t1"}, false); err != nil {
+	if _, err := f.d.readWorkflow().workflowParent(t.Context(), "parent", []string{"t1"}, false); err != nil {
 		t.Fatal(err)
 	}
 	command := commandFor(t, f, "to-do")

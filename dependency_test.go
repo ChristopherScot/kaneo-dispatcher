@@ -20,7 +20,7 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 			}
 			step := func() {
 				t.Helper()
-				if _, err := f.d.workflowParent(ctx, "parent", children, false); err != nil {
+				if _, err := f.d.readWorkflow().workflowParent(ctx, "parent", children, false); err != nil {
 					t.Fatal(err)
 				}
 			}

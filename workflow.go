@@ -78,22 +78,55 @@ type workflowTask struct {
 	Title   string `json:"title"`
 }
 
-// workflowRead shares task and relation reads within one validation pass. It is
-// discarded after a board write and between launch gates, so a pod wake or an
-// earlier move cannot leave the next decision using old board facts.
+// workflowRead shares task, relation, label and activity reads within one
+// planning or validation pass. It is reset after a board write, a rate-limit
+// wait and between launch gates, so a pod wake or an earlier move cannot leave
+// the next decision using old board facts. Only successful reads are kept.
 // A pass is sequential; these maps are never shared between requests.
+//
+// Every method declared on this type reads from the pass; anything reached
+// through the embedded dispatcher, spelled r.projectDispatcher.X, is a fresh
+// read. A fresh check that must still honour the pass's obligations runs on
+// r.revalidation(). A check derived from a cached read is declared here as
+// well as on the dispatcher, or pass callers silently get the fresh one.
 type workflowRead struct {
 	*projectDispatcher
 	tasks           map[string]workflowTask
 	links           map[string][]taskRelation
+	labels          map[string][]string
+	activity        map[string][]activityEntry
 	generation      uint64
 	applyingHandoff string
 	obligations     map[string]taskRelation
 }
 
 func (d *projectDispatcher) readWorkflow() *workflowRead {
-	_, generation := d.kaneoLimit.state()
-	return &workflowRead{projectDispatcher: d, tasks: make(map[string]workflowTask), links: make(map[string][]taskRelation), generation: generation}
+	r := &workflowRead{projectDispatcher: d}
+	r.reset()
+	return r
+}
+
+// reset drops every board fact and starts the pass again from Kaneo's current
+// rate-limit generation. applyingHandoff and obligations are kept; an edge a
+// caller wrote straight into links is a board fact and goes with the rest.
+func (r *workflowRead) reset() {
+	_, r.generation = r.kaneoLimit.state()
+	r.tasks = make(map[string]workflowTask)
+	r.links = make(map[string][]taskRelation)
+	r.labels = make(map[string][]string)
+	r.activity = make(map[string][]activityEntry)
+}
+
+// revalidation is a copy of the pass with its board facts reset; whatever
+// reset keeps still applies, and obligations is shared with r, not copied, so
+// the check must only read it. It is a copy rather than r.reset() so that
+// r.fresh() keeps vouching for the facts the decision was planned from. The
+// copy starts at the same or a later generation, so that one r.fresh() check
+// covers the revalidation too.
+func (r *workflowRead) revalidation() *workflowRead {
+	check := *r
+	check.reset()
+	return &check
 }
 
 func (r *workflowRead) fresh() bool {
@@ -101,26 +134,72 @@ func (r *workflowRead) fresh() bool {
 	return r.generation == generation
 }
 
-func (r *workflowRead) workflowTask(ctx context.Context, id string) (workflowTask, error) {
-	if task, ok := r.tasks[id]; ok {
-		return task, nil
+// cached returns table[id] if present; otherwise it calls fetch and stores the
+// result only on success.
+func cached[V any](table map[string]V, id string, fetch func() (V, error)) (V, error) {
+	if v, ok := table[id]; ok {
+		return v, nil
 	}
-	task, err := r.projectDispatcher.workflowTask(ctx, id)
+	v, err := fetch()
 	if err == nil {
-		r.tasks[id] = task
+		table[id] = v
 	}
-	return task, err
+	return v, err
+}
+
+func (r *workflowRead) workflowTask(ctx context.Context, id string) (workflowTask, error) {
+	return cached(r.tasks, id, func() (workflowTask, error) { return r.projectDispatcher.workflowTask(ctx, id) })
 }
 
 func (r *workflowRead) relations(ctx context.Context, id string) ([]taskRelation, error) {
-	if links, ok := r.links[id]; ok {
-		return links, nil
+	return cached(r.links, id, func() ([]taskRelation, error) { return r.projectDispatcher.relations(ctx, id) })
+}
+
+func (r *workflowRead) taskLabels(ctx context.Context, id string) ([]string, error) {
+	return cached(r.labels, id, func() ([]string, error) { return r.projectDispatcher.taskLabels(ctx, id) })
+}
+
+func (r *workflowRead) taskActivity(ctx context.Context, id string) ([]activityEntry, error) {
+	return cached(r.activity, id, func() ([]activityEntry, error) { return r.projectDispatcher.taskActivity(ctx, id) })
+}
+
+func (r *workflowRead) manualTask(ctx context.Context, id string) (bool, error) {
+	labels, err := r.taskLabels(ctx, id)
+	return slices.Contains(labels, manualLabel), err
+}
+
+func (r *workflowRead) taskRepositories(ctx context.Context, id string) ([]string, error) {
+	labels, err := r.taskLabels(ctx, id)
+	if err != nil {
+		return nil, err
 	}
-	links, err := r.dispatcher.relations(ctx, id)
-	if err == nil {
-		r.links[id] = links
+	return r.repositories(labels), nil
+}
+
+func (r *workflowRead) repoForTask(ctx context.Context, id string) (repo string, ok bool, err error) {
+	repos, err := r.taskRepositories(ctx, id)
+	if err != nil {
+		return "", false, err
 	}
-	return links, err
+	repo, ok = singleRepository(repos)
+	return repo, ok, nil
+}
+
+func (r *workflowRead) taskInRepository(ctx context.Context, id, repo string) (bool, error) {
+	actual, ok, err := r.repoForTask(ctx, id)
+	return ok && strings.EqualFold(actual, repo), err
+}
+
+func (r *workflowRead) taskWork(ctx context.Context, id string, st stage) (workState, error) {
+	acts, err := r.taskActivity(ctx, id)
+	if err != nil {
+		return workState{}, err
+	}
+	return workFromActivity(id, acts, st)
+}
+
+func (r *workflowRead) cardHistory(ctx context.Context, id string) (workState, error) {
+	return r.taskWork(ctx, id, stage{})
 }
 
 var errWorkflowBlocked = errors.New("workflow blocked")
@@ -172,35 +251,35 @@ func (d *projectDispatcher) completedWork(ctx context.Context, id string) (bool,
 // completedWork requires both board completion and a merge into the repository's
 // current default branch. Closing a PR, or merging it into a feature branch,
 // does not release a dependent task.
-func (d *workflowRead) completedWork(ctx context.Context, id string) (bool, error) {
-	task, err := d.workflowTask(ctx, id)
+func (r *workflowRead) completedWork(ctx context.Context, id string) (bool, error) {
+	task, err := r.workflowTask(ctx, id)
 	if err != nil || task.Status != "done" {
 		return false, err
 	}
-	if err := d.requireYieldedDependency(ctx, id); err != nil {
+	if err := r.requireYieldedDependency(ctx, id); err != nil {
 		return false, err
 	}
-	pr, err := d.mergedWork(ctx, id)
+	pr, err := r.mergedWork(ctx, id)
 	if err != nil || pr == nil {
 		return false, err
 	}
-	return d.mergeVerified(ctx, id, pr.Number)
+	return r.mergeVerified(ctx, id, pr.Number)
 }
 
 // mergedWork returns only qualifying, non-invalidated default-branch merges.
-func (d *dispatcher) mergedWork(ctx context.Context, id string) (*pullRequest, error) {
-	repo, ok, err := d.repoForTask(ctx, id)
+func (r *workflowRead) mergedWork(ctx context.Context, id string) (*pullRequest, error) {
+	repo, ok, err := r.repoForTask(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, blocked("%s needs exactly one repo: label", id)
 	}
-	pr, err := d.taskPullRequest(ctx, repo, id)
+	pr, err := r.taskPullRequest(ctx, repo, id)
 	if err != nil || pr == nil || pr.MergedAt == nil {
 		return nil, err
 	}
-	cm, err := d.commandStore(ctx)
+	cm, err := r.commandStore(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +295,7 @@ func (d *dispatcher) mergedWork(ctx context.Context, id string) (*pullRequest, e
 	var repository struct {
 		DefaultBranch string `json:"default_branch"`
 	}
-	if err := d.github(ctx, "/repos/"+repo, &repository); err != nil {
+	if err := r.github(ctx, "/repos/"+repo, &repository); err != nil {
 		return nil, err
 	}
 	if repository.DefaultBranch == "" {
@@ -231,7 +310,7 @@ func (d *dispatcher) mergedWork(ctx context.Context, id string) (*pullRequest, e
 // prerequisites returns the full dependency closure, ordered before their
 // dependents. Both scheduling and launch gates use this walk, including paths
 // through external tasks; neither can overlook an indirect sibling dependency.
-func (d *workflowRead) prerequisites(ctx context.Context, id string) ([]string, error) {
+func (r *workflowRead) prerequisites(ctx context.Context, id string) ([]string, error) {
 	visiting, visited := map[string]bool{}, map[string]bool{}
 	var path []string
 	var dependencies []string
@@ -245,16 +324,16 @@ func (d *workflowRead) prerequisites(ctx context.Context, id string) ([]string, 
 		}
 		visiting[task] = true
 		path = append(path, task)
-		rels, err := d.relations(ctx, task)
+		rels, err := r.relations(ctx, task)
 		if err != nil {
 			return err
 		}
-		if edge, ok := d.obligations[task]; ok && !slices.Contains(rels, edge) {
+		if edge, ok := r.obligations[task]; ok && !slices.Contains(rels, edge) {
 			rels = append(slices.Clone(rels), edge)
 		}
-		for _, r := range rels {
-			if r.Type == "blocks" && r.Target == task {
-				if err := visit(r.Source); err != nil {
+		for _, rel := range rels {
+			if rel.Type == "blocks" && rel.Target == task {
+				if err := visit(rel.Source); err != nil {
 					return err
 				}
 			}
@@ -271,13 +350,13 @@ func (d *workflowRead) prerequisites(ctx context.Context, id string) ([]string, 
 	return dependencies, err
 }
 
-func (d *workflowRead) dependenciesReady(ctx context.Context, id string) error {
-	dependencies, err := d.prerequisites(ctx, id)
+func (r *workflowRead) dependenciesReady(ctx context.Context, id string) error {
+	dependencies, err := r.prerequisites(ctx, id)
 	if err != nil {
 		return err
 	}
 	for _, dependency := range dependencies {
-		done, err := d.completedWork(ctx, dependency)
+		done, err := r.completedWork(ctx, dependency)
 		if err != nil {
 			return err
 		}
@@ -290,25 +369,25 @@ func (d *workflowRead) dependenciesReady(ctx context.Context, id string) error {
 
 // Child order is a stable topological ordering; ticket number breaks ties.
 // Nested or shared children are rejected until their semantics are supported.
-func (d *workflowRead) workflowOrder(ctx context.Context, parent string, children []string) ([]string, error) {
+func (r *workflowRead) workflowOrder(ctx context.Context, parent string, children []string) ([]string, error) {
 	tasks := map[string]workflowTask{}
 	dependencies := map[string][]string{}
 	for _, id := range children {
-		task, err := d.workflowTask(ctx, id)
+		task, err := r.workflowTask(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		tasks[id] = task
-		rels, err := d.relations(ctx, id)
+		rels, err := r.relations(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		for _, r := range rels {
-			if r.Type == "subtask" && (r.Source == id || r.Target == id && r.Source != parent) {
+		for _, rel := range rels {
+			if rel.Type == "subtask" && (rel.Source == id || rel.Target == id && rel.Source != parent) {
 				return nil, blocked("nested or shared subtask %s", id)
 			}
 		}
-		prerequisites, err := d.prerequisites(ctx, id)
+		prerequisites, err := r.prerequisites(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -449,24 +528,24 @@ func saveState(ctx context.Context, maps typedcorev1.ConfigMapInterface, cm *cor
 
 // parentChildren recognizes saved parents even after all their relations are
 // removed. They must fail plan validation, never fall through to leaf handling.
-func (d *dispatcher) parentChildren(ctx context.Context, id string) ([]string, bool, error) {
-	rels, err := d.relations(ctx, id)
+func (r *workflowRead) parentChildren(ctx context.Context, id string) ([]string, bool, error) {
+	rels, err := r.relations(ctx, id)
 	if err != nil {
 		return nil, false, err
 	}
 	children := relationChildren(rels, id)
-	owner, err := d.workflowMembership(ctx, id)
+	owner, err := r.workflowMembership(ctx, id)
 	return children, len(children) > 0 || owner == id, err
 }
 
 // A parent can be paused without changing queue state. Validate its identity
 // and manual gate here so orchestration and direct-child launches agree.
-func (d *workflowRead) workflowParentTask(ctx context.Context, id string) (workflowTask, error) {
-	task, err := d.workflowTask(ctx, id)
+func (r *workflowRead) workflowParentTask(ctx context.Context, id string) (workflowTask, error) {
+	task, err := r.workflowTask(ctx, id)
 	if err != nil {
 		return task, err
 	}
-	rels, err := d.relations(ctx, id)
+	rels, err := r.relations(ctx, id)
 	if err != nil {
 		return task, err
 	}
@@ -475,14 +554,14 @@ func (d *workflowRead) workflowParentTask(ctx context.Context, id string) (workf
 			return task, blocked("nested parent %s", id)
 		}
 	}
-	owner, err := d.workflowMembership(ctx, id)
+	owner, err := r.workflowMembership(ctx, id)
 	if err != nil {
 		return task, err
 	}
 	if owner != "" && owner != id {
 		return task, blocked("parent %s belongs to saved workflow %s", id, owner)
 	}
-	manual, err := d.manualTask(ctx, id)
+	manual, err := r.manualTask(ctx, id)
 	if err != nil {
 		return task, err
 	}
@@ -492,7 +571,7 @@ func (d *workflowRead) workflowParentTask(ctx context.Context, id string) (workf
 	return task, nil
 }
 
-func (d *workflowRead) checkWorkflowPlan(ctx context.Context, state *workflow, order []string) error {
+func (r *workflowRead) checkWorkflowPlan(ctx context.Context, state *workflow, order []string) error {
 	canonical := state.Order
 	if state.Canonical != nil {
 		canonical = state.Canonical
@@ -505,7 +584,7 @@ func (d *workflowRead) checkWorkflowPlan(ctx context.Context, state *workflow, o
 			continue
 		}
 		if i < state.Index {
-			done, err := d.completedWork(ctx, sibling)
+			done, err := r.completedWork(ctx, sibling)
 			if err != nil {
 				return err
 			}
@@ -513,7 +592,7 @@ func (d *workflowRead) checkWorkflowPlan(ctx context.Context, state *workflow, o
 				return blocked("previous child %s is not Done and merged", sibling)
 			}
 		} else {
-			task, err := d.workflowTask(ctx, sibling)
+			task, err := r.workflowTask(ctx, sibling)
 			if err != nil {
 				return err
 			}
@@ -521,7 +600,7 @@ func (d *workflowRead) checkWorkflowPlan(ctx context.Context, state *workflow, o
 				if task.Status != authorColumn {
 					return blocked("parked child %s changed columns", sibling)
 				}
-				work, err := d.cardHistory(ctx, sibling)
+				work, err := r.cardHistory(ctx, sibling)
 				if err != nil {
 					return err
 				}
@@ -599,65 +678,76 @@ func nextWorkflow(ctx context.Context, state workflow, seen workflowObservation)
 	}
 }
 
+// eligibleParent checks the parent and its direct child membership.
+func (r *workflowRead) eligibleParent(ctx context.Context, id string, children []string) (workflowTask, error) {
+	parent, err := r.workflowParentTask(ctx, id)
+	if err != nil {
+		return parent, err
+	}
+	if parent.Status != authorColumn && parent.Status != strandedColumn {
+		return parent, blocked("parent %s is paused in %s", id, parent.Status)
+	}
+	if err := r.dependenciesReady(ctx, id); err != nil {
+		return parent, err
+	}
+	rels, err := r.relations(ctx, id)
+	if err != nil {
+		return parent, err
+	}
+	if !slices.Equal(relationChildren(rels, id), children) {
+		return parent, blocked("parent %s relations changed", id)
+	}
+	return parent, nil
+}
+
 // workflowParent runs state-only transitions until it holds or performs the
 // child activation/final completion. Every iteration rereads durable state;
 // retries and overlapping replicas use exactly the same transition table.
-func (d *projectDispatcher) workflowParent(ctx context.Context, id string, children []string, dry bool) (cardResult, error) {
+//
+// The pass it runs on is reset in place after every board write and after a
+// rate-limit wait. Before a write the manual label, status and column visit
+// are re-read, along with the dependencies and the parent plan authorizing the move.
+func (r *workflowRead) workflowParent(ctx context.Context, id string, children []string, dry bool) (cardResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	result := cardResult{skipped, id + ": sequential workflow"}
 	children = slices.Clone(children)
 	slices.Sort(children)
-	read := d.readWorkflow()
 	for {
-		parent, err := read.workflowParentTask(ctx, id)
+		parent, err := r.eligibleParent(ctx, id, children)
 		if err != nil {
 			return result, err
 		}
-		if parent.Status != authorColumn && parent.Status != strandedColumn {
-			return result, blocked("parent %s is paused in %s", id, parent.Status)
-		}
-		if err := read.dependenciesReady(ctx, id); err != nil {
-			return result, err
-		}
-		// Each board write starts a fresh validation pass.
-		rels, err := read.relations(ctx, id)
-		if err != nil {
-			return result, err
-		}
-		if !slices.Equal(relationChildren(rels, id), children) {
-			return result, blocked("parent %s relations changed", id)
-		}
-		order, err := read.workflowOrder(ctx, id, children)
-		if err != nil {
-			return result, err
-		}
-		cm, state, err := loadWorkflow(ctx, d.stateMaps, id)
+		cm, state, err := loadWorkflow(ctx, r.stateMaps, id)
 		if err != nil {
 			return result, err
 		}
 		newPlan := state == nil
+		startingParent := newPlan && parent.Status == authorColumn
 		if newPlan {
-			state = &workflow{Order: order, Phase: readyChild}
+			state = &workflow{Phase: readyChild}
+			if !startingParent {
+				state.Order, err = r.workflowOrder(ctx, id, children)
+				if err != nil {
+					return result, err
+				}
+			}
 		}
-		if err := read.checkWorkflowPlan(ctx, state, order); err != nil {
-			return result, err
-		}
-		order = state.Order
+		order := state.Order
 		seen := workflowObservation{ParentID: id, ParentStatus: parent.Status}
-		work, err := d.taskWork(ctx, id, d.flow.routes()[authorColumn])
+		work, err := r.taskWork(ctx, id, r.flow.routes()[authorColumn])
 		if err != nil {
 			return result, err
 		}
 		seen.ParentVisit = work.enteredAt
 		if state.Index < len(order) {
 			child := order[state.Index]
-			task, err := read.workflowTask(ctx, child)
+			task, err := r.workflowTask(ctx, child)
 			if err != nil {
 				return result, err
 			}
 			seen.ChildStatus = task.Status
-			work, err := d.taskWork(ctx, child, d.flow.routes()[authorColumn])
+			work, err := r.taskWork(ctx, child, r.flow.routes()[authorColumn])
 			if err != nil {
 				return result, err
 			}
@@ -665,12 +755,12 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 			if newPlan {
 				state.BacklogSince = work.enteredAt
 			}
-			seen.ChildDone, err = read.completedWork(ctx, child)
+			seen.ChildDone, err = r.completedWork(ctx, child)
 			if err != nil {
 				return result, err
 			}
 			if seen.ChildDone && state.Index+1 < len(order) {
-				work, err := d.taskWork(ctx, order[state.Index+1], d.flow.routes()[authorColumn])
+				work, err := r.taskWork(ctx, order[state.Index+1], r.flow.routes()[authorColumn])
 				if err != nil {
 					return result, err
 				}
@@ -686,26 +776,61 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 				return result, fmt.Errorf("workflow intent names a task other than its parent or current child")
 			}
 		}
-		decision, err := d.flow.nextWorkflow(ctx, *state, seen)
+		decision, err := r.flow.nextWorkflow(ctx, *state, seen)
 		if err != nil {
 			return result, err
 		}
-		if !decision.Changed {
-			return result, nil
-		}
-		if decision.Move != nil && decision.Move.Task != id {
-			manual, err := d.manualTask(ctx, decision.Move.Task)
+		// Check the whole plan once, at the point where it authorizes this
+		// decision. A parent-start decision needs only the parent's visit;
+		// its durable order is derived below from fresh pre-claim reads.
+		plan := r
+		var prepared *ticketMove
+		if move := decision.Move; move != nil {
+			check := r.revalidation()
+			manual, err := check.manualTask(ctx, move.Task)
 			if err != nil {
 				return result, err
 			}
 			if manual {
-				return result, blocked("%s requires manual work/approval (%s)", decision.Move.Task, manualLabel)
+				return result, blocked("%s requires manual work/approval (%s)", move.Task, manualLabel)
 			}
-			if err := read.dependenciesReady(ctx, decision.Move.Task); err != nil {
+			if err := check.dependenciesReady(ctx, move.Task); err != nil {
+				return result, err
+			}
+			currentParent, err := check.eligibleParent(ctx, id, children)
+			if err != nil {
+				return result, err
+			}
+			if currentParent.Status != seen.ParentStatus {
+				return result, errCardChanged
+			}
+			plan = check
+		}
+		// A resolved intent only clears the record of a previous PUT. The
+		// next iteration checks the plan before advancing or writing again.
+		if state.Pending == nil {
+			currentOrder, err := plan.workflowOrder(ctx, id, children)
+			if err != nil {
+				return result, err
+			}
+			if startingParent {
+				if len(currentOrder) == 0 {
+					return result, blocked("parent %s has no subtasks", id)
+				}
+				first, err := plan.cardHistory(ctx, currentOrder[0])
+				if err != nil {
+					return result, err
+				}
+				state.Order, state.BacklogSince = currentOrder, first.enteredAt
+				decision.State.Order, decision.State.BacklogSince = state.Order, state.BacklogSince
+			}
+			if err := plan.checkWorkflowPlan(ctx, state, currentOrder); err != nil {
 				return result, err
 			}
 		}
-		var prepared *ticketMove
+		if !decision.Changed {
+			return result, nil
+		}
 		if move := decision.Move; move != nil {
 			event := "child-queued"
 			if move.Task == id {
@@ -714,30 +839,30 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 					event = "parent-completed"
 				}
 			}
-			prepared, err = d.prepareMove(ctx, move.Task, move.From, event, move.Visit)
+			prepared, err = r.prepareMove(ctx, move.Task, move.From, event, move.Visit)
 			if err != nil {
 				return result, err
 			}
 		}
-		if !read.fresh() {
-			read = d.readWorkflow()
+		if !r.fresh() {
+			r.reset()
 			continue
 		}
 		if dry {
 			return cardResult{skipped, id + ": sequential workflow [dry-run]"}, nil
 		}
-		if err := saveState(ctx, d.stateMaps, cm, id, &decision.State); err != nil {
+		if err := saveState(ctx, r.stateMaps, cm, id, &decision.State); err != nil {
 			return result, err
 		}
 		if prepared == nil {
 			continue
 		}
-		ok, err := d.applyMove(ctx, prepared, false)
+		ok, err := r.applyMove(ctx, prepared, false)
 		if err != nil {
 			if !prepared.attempted {
 				// Only undo our own claim, and only when PUT was never reached.
 				// A competing writer wins the CAS; its state is never overwritten.
-				if restoreErr := saveState(ctx, d.stateMaps, cm, id, state); restoreErr != nil {
+				if restoreErr := saveState(ctx, r.stateMaps, cm, id, state); restoreErr != nil {
 					return result, errors.Join(err, restoreErr)
 				}
 			}
@@ -753,59 +878,64 @@ func (d *projectDispatcher) workflowParent(ctx context.Context, id string, child
 		if move.Task != id {
 			return cardResult{redispatched, id + ": activated " + move.Task}, nil
 		}
-		read = d.readWorkflow()
+		r.reset()
 	}
 }
 
-// workflowGate is used both before waking and immediately before launching.
-// It also applies to direct child drags, so a webhook cannot bypass the queue.
+// workflowGate checks eligibility from a fresh pass. Stage admission uses
+// settledGate on its own pass to reuse the same labels for routing.
 func (d *projectDispatcher) workflowGate(ctx context.Context, id string) error {
+	return d.readWorkflow().settledGate(ctx, id)
+}
+
+// settledGate is gate, repeated from a reset pass whenever a rate-limit wait
+// interleaved the check. The pass ends holding the facts the verdict used.
+func (r *workflowRead) settledGate(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	for {
-		read := d.readWorkflow()
-		err := read.gate(ctx, id)
-		if err != nil || read.fresh() {
+		err := r.gate(ctx, id)
+		if err != nil || r.fresh() {
 			return err
 		}
+		r.reset()
 	}
 }
 
-func (read *workflowRead) gate(ctx context.Context, id string) error {
-	d := read.projectDispatcher
-	manual, err := d.manualTask(ctx, id)
+func (r *workflowRead) gate(ctx context.Context, id string) error {
+	manual, err := r.manualTask(ctx, id)
 	if err != nil {
 		return err
 	}
 	if manual {
 		return blocked("%s requires manual work/approval (%s)", id, manualLabel)
 	}
-	if err := read.requireYieldedDependency(ctx, id); err != nil {
+	if err := r.requireYieldedDependency(ctx, id); err != nil {
 		return err
 	}
-	if err := read.dependenciesReady(ctx, id); err != nil {
+	if err := r.dependenciesReady(ctx, id); err != nil {
 		return err
 	}
-	rels, err := read.relations(ctx, id)
+	rels, err := r.relations(ctx, id)
 	if err != nil {
 		return err
 	}
 	var parent string
-	for _, r := range rels {
-		if r.Type != "subtask" {
+	for _, rel := range rels {
+		if rel.Type != "subtask" {
 			continue
 		}
-		if r.Source == id {
+		if rel.Source == id {
 			return blocked("parent %s cannot run a worker stage", id)
 		}
-		if r.Target == id {
-			if parent != "" && parent != r.Source {
+		if rel.Target == id {
+			if parent != "" && parent != rel.Source {
 				return blocked("shared subtask %s", id)
 			}
-			parent = r.Source
+			parent = rel.Source
 		}
 	}
-	savedParent, err := d.workflowMembership(ctx, id)
+	savedParent, err := r.workflowMembership(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -818,32 +948,32 @@ func (read *workflowRead) gate(ctx context.Context, id string) error {
 	if parent == "" {
 		return nil
 	}
-	task, err := read.workflowParentTask(ctx, parent)
+	task, err := r.workflowParentTask(ctx, parent)
 	if err != nil {
 		return err
 	}
 	if task.Status != strandedColumn {
 		return blocked("parent %s is not In Progress", parent)
 	}
-	_, state, err := loadWorkflow(ctx, d.stateMaps, parent)
+	_, state, err := loadWorkflow(ctx, r.stateMaps, parent)
 	if err != nil {
 		return err
 	}
 	if state == nil || state.Index >= len(state.Order) || state.Order[state.Index] != id {
 		return blocked("%s is not the selected child of %s", id, parent)
 	}
-	rels, err = read.relations(ctx, parent)
+	rels, err = r.relations(ctx, parent)
 	if err != nil {
 		return err
 	}
-	order, err := read.workflowOrder(ctx, parent, relationChildren(rels, parent))
+	order, err := r.workflowOrder(ctx, parent, relationChildren(rels, parent))
 	if err != nil {
 		return err
 	}
-	if err := read.checkWorkflowPlan(ctx, state, order); err != nil {
+	if err := r.checkWorkflowPlan(ctx, state, order); err != nil {
 		return err
 	}
-	return read.dependenciesReady(ctx, parent)
+	return r.dependenciesReady(ctx, parent)
 }
 
 // Membership survives relation deletion. Without this lookup, detaching a

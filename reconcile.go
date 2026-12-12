@@ -202,14 +202,18 @@ func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep
 // read as "nothing to do", because a card nobody can see is the failure
 // this sweep exists for.
 func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c card, dryRun bool, b board, queue *[]queuedCard) (cardResult, error) {
-	children, isParent, err := d.parentChildren(ctx, c.ID)
+	// One planning pass per card: its labels, relations and history are read
+	// once here. What a board write re-reads is stated at workflowParent;
+	// a launch gates again from a new pass in runStage.
+	read := d.readWorkflow()
+	children, isParent, err := read.parentChildren(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
 	}
 	if isParent {
-		return d.workflowParent(ctx, c.ID, children, dryRun)
+		return read.workflowParent(ctx, c.ID, children, dryRun)
 	}
-	manual, err := d.manualTask(ctx, c.ID)
+	manual, err := read.manualTask(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
 	}
@@ -222,7 +226,7 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 		st = d.flow.routes()[authorColumn]
 	}
 
-	repo, ok, err := d.repoForTask(ctx, c.ID)
+	repo, ok, err := read.repoForTask(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
 	}
@@ -232,22 +236,12 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 	if err := d.requireRepository(repo); err != nil {
 		return cardResult{skipped, c.name() + ": " + err.Error()}, nil
 	}
-	pr, err := d.mergedWork(ctx, c.ID)
+	pr, err := read.mergedWork(ctx, c.ID)
 	if err != nil {
 		return cardResult{}, err
 	}
 	if pr != nil {
-		if err := d.readWorkflow().requireYieldedDependency(ctx, c.ID); err != nil {
-			return cardResult{}, err
-		}
-		verified, err := d.mergeVerified(ctx, c.ID, pr.Number)
-		if err != nil {
-			return cardResult{}, err
-		}
-		if !verified {
-			return cardResult{skipped, c.name() + ": commanded merge is awaiting verification or recovery"}, nil
-		}
-		changed, err := d.completeMergedTask(ctx, c.ID, column, b, dryRun)
+		changed, err := d.completeMergedTask(ctx, c.ID, column, repo, pr.Number, b, dryRun)
 		if err != nil {
 			return cardResult{}, err
 		}
@@ -281,10 +275,10 @@ func (d *projectDispatcher) reconcileCard(ctx context.Context, column string, c 
 		return cardResult{}, nil
 	}
 
-	if err := d.workflowGate(ctx, c.ID); err != nil {
+	if err := read.settledGate(ctx, c.ID); err != nil {
 		return cardResult{}, err
 	}
-	work, err := d.taskWork(ctx, c.ID, st)
+	work, err := read.taskWork(ctx, c.ID, st)
 	if err == nil {
 		work, err = d.commandWork(ctx, c.ID, st, work)
 	}
@@ -359,22 +353,40 @@ func (w workState) clock(c card) (time.Time, error) {
 	return at, nil
 }
 
+// activityEntry is one entry of a card's Kaneo activity feed, as the column
+// visit and stage start reads see it.
+type activityEntry struct {
+	Type      string `json:"type"`
+	CreatedAt string `json:"createdAt"`
+	Content   string `json:"content"`
+	EventData *struct {
+		NewStatus string `json:"newStatus"`
+		OldStatus string `json:"oldStatus"`
+	} `json:"eventData"`
+}
+
+// taskActivity is the one read behind taskWork and cardHistory. A pass caches
+// this read; see workflowRead.
+func (d *dispatcher) taskActivity(ctx context.Context, id string) ([]activityEntry, error) {
+	var acts []activityEntry
+	err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts)
+	return acts, err
+}
+
 // taskWork reads a card's latest column visit and, for a stage, the latest
 // start of that stage within the visit. cardHistory is the stage-free read.
 func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workState, error) {
-	var acts []struct {
-		Type      string `json:"type"`
-		CreatedAt string `json:"createdAt"`
-		Content   string `json:"content"`
-		EventData *struct {
-			NewStatus string `json:"newStatus"`
-			OldStatus string `json:"oldStatus"`
-		} `json:"eventData"`
+	acts, err := d.taskActivity(ctx, id)
+	if err != nil {
+		return workState{}, err
 	}
+	return workFromActivity(id, acts, st)
+}
+
+// workFromActivity folds a card's feed into its latest column visit and the
+// latest start of st within that visit.
+func workFromActivity(id string, acts []activityEntry, st stage) (workState, error) {
 	var work workState
-	if err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &acts); err != nil {
-		return work, err
-	}
 	marker := workStartedPrefix + path.Base(st.script)
 	for _, a := range acts {
 		moved := a.Type == "status_changed"
@@ -498,7 +510,9 @@ func (d *dispatcher) taskPullRequest(ctx context.Context, repo, id string) (*pul
 // Kaneo requires a full task PUT. Re-read first, preserve its fields, strip
 // nulls as required by the API, and verify the result. There is no conditional
 // update support, so a concurrent edit between GET and PUT remains possible.
-func (d *projectDispatcher) completeMergedTask(ctx context.Context, id, column string, b board, dry bool) (bool, error) {
+func (d *projectDispatcher) completeMergedTask(ctx context.Context, id, column, repo string, prNumber int, b board, dry bool) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	done := 0
 	for _, col := range b.Data.Columns {
 		if col.Slug == "done" {
@@ -512,5 +526,41 @@ func (d *projectDispatcher) completeMergedTask(ctx context.Context, id, column s
 	if err != nil {
 		return false, err
 	}
-	return d.moveTicket(ctx, id, column, "merge-observed", work.enteredAt, dry)
+	// Planning established that this PR merged. Recheck the board facts
+	// that tie it to this card before claiming the completion.
+	check := d.readWorkflow()
+	_, parent, err := check.parentChildren(ctx, id)
+	if err != nil || parent {
+		return false, err
+	}
+	manual, err := check.manualTask(ctx, id)
+	if err != nil || manual {
+		return false, err
+	}
+	sameRepo, err := check.taskInRepository(ctx, id, repo)
+	if err != nil || !sameRepo {
+		return false, err
+	}
+	if err := check.requireYieldedDependency(ctx, id); err != nil {
+		return false, err
+	}
+	currentPR, err := check.mergedWork(ctx, id)
+	if err != nil || currentPR == nil || currentPR.Number != prNumber {
+		return false, err
+	}
+	verified, err := d.mergeVerified(ctx, id, prNumber)
+	if err != nil {
+		return false, err
+	}
+	if !verified {
+		return false, blocked("commanded merge is awaiting verification or recovery")
+	}
+	move, err := d.prepareMove(ctx, id, column, "merge-observed", work.enteredAt)
+	if err != nil {
+		return false, err
+	}
+	if !check.fresh() {
+		return false, errKaneoObservationChanged
+	}
+	return d.applyMove(ctx, move, dry)
 }

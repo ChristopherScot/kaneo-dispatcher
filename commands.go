@@ -230,22 +230,29 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 			return nil, err
 		}
 	}
+	var hold evidenceHold
 	if command.Phase != basePending {
 		if err = d.bindChange(ctx, command, old, cm, work); err == nil {
 			err = d.bindVerification(ctx, command, old)
 		}
-		if err != nil {
-			var hold evidenceHold
-			if errors.As(err, &hold) {
-				return nil, d.holdVerification(ctx, id, column, work, command.Stage, string(hold))
-			}
+		if err != nil && !errors.As(err, &hold) {
 			return nil, err
 		}
 	}
 	if command.Stage == "merge" {
 		command.ReviewProfile, command.ReviewProfileDigest = d.review.name, d.review.digest
 	}
-	// Snapshot reads may be slow. A changed visit must not inherit this plan.
+	// Constructing the prompt and binding review evidence can take time.
+	// Validate eligibility again before either reserving work or moving a
+	// ticket whose evidence requires a hold.
+	_, generation := d.kaneoLimit.state()
+	currentBackend, err := d.stageBackend(ctx, id, repo)
+	if err != nil {
+		return nil, err
+	}
+	if currentBackend != backend {
+		return nil, errCardChanged
+	}
 	task, err := d.workflowTask(ctx, id)
 	if err != nil {
 		return nil, err
@@ -256,6 +263,12 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 	}
 	if task.Status != column || !latest.enteredAt.Equal(work.enteredAt) {
 		return nil, errCardChanged
+	}
+	if _, current := d.kaneoLimit.state(); current != generation {
+		return nil, errKaneoObservationChanged
+	}
+	if hold != "" {
+		return nil, d.holdVerification(ctx, id, column, work, command.Stage, string(hold))
 	}
 	if err := d.writeCommandRecord(ctx, cm, id, command, true); err != nil {
 		return nil, err
@@ -645,7 +658,7 @@ func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.Con
 		return err
 	}
 	if report.Event == "merge-succeeded" {
-		merged, err := d.mergedWork(ctx, report.Task)
+		merged, err := d.readWorkflow().mergedWork(ctx, report.Task)
 		if err != nil {
 			return err
 		}
@@ -767,7 +780,7 @@ func (d *projectDispatcher) finishReportedMerge(ctx context.Context, cm *corev1.
 		return blocked("no matching merge completion intent")
 	}
 	_, generation := d.kaneoLimit.state()
-	pr, err := d.mergedWork(ctx, id)
+	pr, err := d.readWorkflow().mergedWork(ctx, id)
 	if err != nil {
 		return err
 	}

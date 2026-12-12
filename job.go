@@ -63,6 +63,10 @@ func (d *dispatcher) taskBackend(ctx context.Context, id string) (string, error)
 	if err != nil {
 		return "", err
 	}
+	return d.backendFromLabels(labels)
+}
+
+func (d *dispatcher) backendFromLabels(labels []string) (string, error) {
 	backend := ""
 	for _, label := range labels {
 		value, found := strings.CutPrefix(label, backendLabelPrefix)
