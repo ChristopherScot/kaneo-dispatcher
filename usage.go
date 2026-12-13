@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"encoding/json"
@@ -84,6 +85,9 @@ func readUsage(ctx context.Context, image imageReader, jobs typedbatchv1.JobInte
 	if len(probe.Spec.Template.Spec.Containers) != 1 {
 		return claudeUsage{}, errors.New("expected one container in usage Job template")
 	}
+	if probe.Spec.ActiveDeadlineSeconds == nil || *probe.Spec.ActiveDeadlineSeconds <= 0 {
+		return claudeUsage{}, errors.New("missing usage Job deadline")
+	}
 	pinned, err := image.pinned(ctx)
 	if err != nil {
 		return claudeUsage{}, err
@@ -100,7 +104,8 @@ func readUsage(ctx context.Context, image imageReader, jobs typedbatchv1.JobInte
 	// The termination message is bounded by Kubernetes and needs no log access.
 	selector := batchv1.ControllerUidLabel + "=" + string(job.UID)
 	var usage claudeUsage
-	err = wait.PollUntilContextTimeout(ctx, 2*time.Second, 6*time.Minute, true, func(ctx context.Context) (bool, error) {
+	timeout := time.Duration(*probe.Spec.ActiveDeadlineSeconds)*time.Second + time.Minute
+	err = wait.PollUntilContextTimeout(ctx, 5*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
 		list, err := pods.List(ctx, metav1.ListOptions{LabelSelector: selector})
 		if err != nil || len(list.Items) == 0 {
 			return false, err
@@ -109,19 +114,21 @@ func readUsage(ctx context.Context, image imageReader, jobs typedbatchv1.JobInte
 			return false, errors.New("expected exactly one pod owned by the usage Job")
 		}
 		status := list.Items[0].Status
-		switch status.Phase {
-		case corev1.PodFailed:
-			return false, fmt.Errorf("probe failed (%s)", status.Reason)
-		case corev1.PodSucceeded:
-			for _, c := range status.ContainerStatuses {
-				if t := c.State.Terminated; c.Name == "usage" && t != nil && t.ExitCode == 0 {
-					usage, err = parseUsage([]byte(t.Message))
-					return err == nil, err
-				}
-			}
-			return false, errors.New("missing successful usage container")
+		if status.Phase != corev1.PodFailed && status.Phase != corev1.PodSucceeded {
+			return false, nil
 		}
-		return false, nil
+		for _, c := range status.ContainerStatuses {
+			t := c.State.Terminated
+			if c.Name != "usage" || t == nil {
+				continue
+			}
+			if t.ExitCode != 0 || status.Phase != corev1.PodSucceeded {
+				return false, fmt.Errorf("probe exited %d (%s)", t.ExitCode, cmp.Or(t.Reason, status.Reason, string(status.Phase)))
+			}
+			usage, err = parseUsage([]byte(t.Message))
+			return err == nil, err
+		}
+		return false, fmt.Errorf("no terminated usage container (%s)", cmp.Or(status.Reason, string(status.Phase)))
 	})
 	if err != nil {
 		return claudeUsage{}, fmt.Errorf("usage Job %s: %w", job.Name, err)

@@ -397,8 +397,17 @@ and a temporary home. One Haiku request through Claude Code returns a
 sessions. The dispatcher lists pods by Job UID, verifies ownership and reads
 the successful container's termination message. A failed probe, missing
 utilization or share outside 0–1 stops promotion. Look for `promotion failed`
-in the dispatcher logs. The Job has a five-minute deadline and Kubernetes
-cleans it up two minutes after it finishes, even if the dispatcher restarts.
+in the dispatcher logs. The Job allows 40 minutes including a cold
+image pull. The CLI gets two minutes and must return a successful final
+result. Kubernetes removes the Job two minutes after it finishes, even if
+the dispatcher restarts.
+
+Changing the execution default to `session` still uses the quota Job.
+To recover promotion during a Job subsystem outage, pause and drain dispatch,
+restore the original session workloads and the dispatcher source and Role
+from `b642b50da6c4a9777193c1a420a572a399aa9169` through GitOps, set
+`KANEO_DEFAULT_BACKEND=session`, and render the manifests. Verify the running
+binary and Role before a signed dry run and reopening admission.
 
 `POST /promote` answers 202 with the body `promotion accepted`, which the
 CronJob checks: a dispatcher from before promotion also answers any POST with

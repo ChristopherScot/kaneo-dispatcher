@@ -205,8 +205,11 @@ func TestJobPromotionDoesNotTouchSessions(t *testing.T) {
 	}
 	f.cluster.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		j := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
-		if j.Spec.Template.Spec.Containers[0].Image != testImage || j.Spec.TTLSecondsAfterFinished == nil || j.Spec.ActiveDeadlineSeconds == nil {
-			t.Fatal("usage probe needs the pinned task image and bounded lifetime")
+		if got := j.Spec.Template.Spec.Containers[0].Image; got != testImage {
+			t.Errorf("usage image = %q, want %q", got, testImage)
+		}
+		if ttl := j.Spec.TTLSecondsAfterFinished; ttl == nil || *ttl <= 0 {
+			t.Error("usage Job needs a positive cleanup TTL")
 		}
 		j.UID = "current"
 		return true, j, nil

@@ -8,7 +8,8 @@ metadata:
     app: kaneo-usage
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: 300
+  # The CLI gets 120 seconds. Cold pulls have taken 34 minutes on k3s.
+  activeDeadlineSeconds: 2400
   ttlSecondsAfterFinished: 120
   template:
     metadata:
@@ -65,6 +66,9 @@ spec:
               timeout 120 claude -p "Reply with exactly: OK" --tools "" \
                 --no-session-persistence --model haiku --max-turns 1 \
                 --output-format stream-json --verbose |
-                jq -cse 'map(select(.type == "rate_limit_event")) | last // empty |
+                jq -cse '
+                  select(.[-1] | .type == "result" and .is_error == false and
+                    (.subtype == null or .subtype == "" or .subtype == "success")) |
+                  map(select(.type == "rate_limit_event")) | last // empty |
                   {type, rate_limit_info: {unifiedWindows: .rate_limit_info.unifiedWindows}}' \
                   > /dev/termination-log
