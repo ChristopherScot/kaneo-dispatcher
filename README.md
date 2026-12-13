@@ -403,11 +403,15 @@ result. Kubernetes removes the Job two minutes after it finishes, even if
 the dispatcher restarts.
 
 Changing the execution default to `session` still uses the quota Job.
-To recover promotion during a Job subsystem outage, pause and drain dispatch,
+To roll back the quota Job, pause and drain dispatch,
 restore the original session workloads and the dispatcher source and Role
 from `b642b50da6c4a9777193c1a420a572a399aa9169` through GitOps, set
-`KANEO_DEFAULT_BACKEND=session`, and render the manifests. Verify the running
-binary and Role before a signed dry run and reopening admission.
+`KANEO_DEFAULT_BACKEND=session`, and render the manifests. While paused, verify the running
+binary and Role. Once drained, reopen admission. When the board is idle and
+a card qualifies, send a signed `POST /promote?dry` and check the log for
+both utilization fields. A paused dispatcher accepts the request but holds
+before checking quota. The scheduled trigger itself requires a working
+CronJob controller.
 
 `POST /promote` answers 202 with the body `promotion accepted`, which the
 CronJob checks: a dispatcher from before promotion also answers any POST with
