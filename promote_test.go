@@ -3,15 +3,18 @@ package main
 import (
 	"context"
 	"errors"
-	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // A rate_limit_event as Claude Code 2.1 printed it in claude-session-1.
@@ -27,8 +30,8 @@ func promotable(t *testing.T) *fixture {
 }
 
 func (f *fixture) setUsage(fiveHour, sevenDay float64) {
-	f.d.usage = func(context.Context, string) (claudeUsage, error) {
-		return claudeUsage{FiveHour: usageWindow{Utilization: fiveHour}, SevenDay: usageWindow{Utilization: sevenDay}}, nil
+	f.d.usage = func(context.Context) (claudeUsage, error) {
+		return claudeUsage{FiveHour: fiveHour, SevenDay: sevenDay}, nil
 	}
 }
 
@@ -161,12 +164,61 @@ func TestPromoteRequiresMoreThanTheThresholdLeftInBothWindows(t *testing.T) {
 
 func TestPromoteFailsClosedWhenUsageIsUnreadable(t *testing.T) {
 	f := promotable(t)
-	f.d.usage = func(context.Context, string) (claudeUsage, error) { return claudeUsage{}, errors.New("probe exited 1") }
+	f.d.usage = func(context.Context) (claudeUsage, error) { return claudeUsage{}, errors.New("probe exited 1") }
 	f.enqueue("c", backlogColumn, "medium", time.Now())
 	if _, err := f.d.promote(t.Context(), false); err == nil {
 		t.Error("promote() error = nil without a usage reading, want error")
 	}
 	f.wantColumns(map[string]string{"c": backlogColumn})
+}
+
+func TestJobPromotionDoesNotTouchSessions(t *testing.T) {
+	f := promotable(t)
+	f.d.defaultBackend = jobBackend
+	f.enqueue("c", backlogColumn, "medium", time.Now())
+	f.d.usage = func(ctx context.Context) (claudeUsage, error) {
+		return readUsage(ctx, f.d.workerImage, f.d.jobs, f.cluster.CoreV1().Pods(testNamespace))
+	}
+
+	// A previous probe reported low usage. Only this probe's result counts.
+	for _, uid := range []string{"previous", "current"} {
+		report := capturedUsage
+		if uid == "previous" {
+			report = strings.NewReplacer("0.6", "0.1", "0.5", "0.1").Replace(report)
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: uid, Namespace: testNamespace,
+				Labels:          map[string]string{batchv1.ControllerUidLabel: uid},
+				OwnerReferences: []metav1.OwnerReference{{UID: types.UID(uid), Controller: new(true)}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodSucceeded,
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "usage", State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{Message: report},
+				}}},
+			},
+		}
+		if err := f.cluster.Tracker().Add(pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.cluster.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		j := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+		if j.Spec.Template.Spec.Containers[0].Image != testImage || j.Spec.TTLSecondsAfterFinished == nil || j.Spec.ActiveDeadlineSeconds == nil {
+			t.Fatal("usage probe needs the pinned task image and bounded lifetime")
+		}
+		j.UID = "current"
+		return true, j, nil
+	})
+	result := f.promote(false)
+	if result.usage == nil || result.usage.FiveHour != 0.6 {
+		t.Fatalf("expected the current usage report, got %+v", result.usage)
+	}
+	f.wantColumns(map[string]string{"c": backlogColumn})
+	if got := f.pods.actions(); len(got) != 0 {
+		t.Errorf("promotion touched session pods: %v", got)
+	}
 }
 
 func TestPromoteHoldsWhileAPodIsRunningAStage(t *testing.T) {
@@ -199,12 +251,12 @@ func TestPromoteReportsACorruptCommandStoreAsAnError(t *testing.T) {
 func TestPromoteRechecksIdlenessAfterTheSlowSteps(t *testing.T) {
 	f := promotable(t)
 	f.enqueue("c", backlogColumn, "medium", time.Now())
-	f.d.usage = func(context.Context, string) (claudeUsage, error) {
+	f.d.usage = func(context.Context) (claudeUsage, error) {
 		// A human drags a card in while the probe runs.
 		f.kaneo.mu.Lock()
 		defer f.kaneo.mu.Unlock()
 		f.kaneo.tasks["dragged"] = map[string]any{"id": "dragged", "projectId": "proj", "status": authorColumn, "createdAt": ago(time.Minute)}
-		return claudeUsage{FiveHour: usageWindow{Utilization: 0.1}, SevenDay: usageWindow{Utilization: 0.1}}, nil
+		return claudeUsage{FiveHour: 0.1, SevenDay: 0.1}, nil
 	}
 	f.promote(false)
 	f.wantColumns(map[string]string{"c": backlogColumn})
@@ -261,9 +313,9 @@ func TestPromoteClaimsTheDayItMovesIn(t *testing.T) {
 	f := promotable(t)
 	now := time.Date(2026, 11, 28, 23, 59, 0, 0, time.UTC)
 	f.d.now = func() time.Time { return now }
-	f.d.usage = func(context.Context, string) (claudeUsage, error) {
+	f.d.usage = func(context.Context) (claudeUsage, error) {
 		now = now.Add(5 * time.Minute) // the probe runs past midnight
-		return claudeUsage{FiveHour: usageWindow{Utilization: 0.1}, SevenDay: usageWindow{Utilization: 0.1}}, nil
+		return claudeUsage{FiveHour: 0.1, SevenDay: 0.1}, nil
 	}
 	f.enqueue("first", backlogColumn, "high", time.Now().Add(-time.Hour))
 	f.enqueue("second", backlogColumn, "low", time.Now())
@@ -343,11 +395,11 @@ func TestBacklogMovesLeaveThePromotionStoreAlone(t *testing.T) {
 func TestPromoteHoldsWhenTheChosenCardMovesDuringTheProbe(t *testing.T) {
 	f := promotable(t)
 	f.enqueue("c", backlogColumn, "medium", time.Now())
-	f.d.usage = func(context.Context, string) (claudeUsage, error) {
+	f.d.usage = func(context.Context) (claudeUsage, error) {
 		f.kaneo.mu.Lock()
 		defer f.kaneo.mu.Unlock()
 		f.kaneo.tasks["c"]["status"] = "done" // closed by hand meanwhile
-		return claudeUsage{FiveHour: usageWindow{Utilization: 0.1}, SevenDay: usageWindow{Utilization: 0.1}}, nil
+		return claudeUsage{FiveHour: 0.1, SevenDay: 0.1}, nil
 	}
 	if _, err := f.d.promote(t.Context(), false); !errors.Is(err, errHeld) {
 		t.Errorf("promote() error = %v, want a hold", err)
@@ -514,7 +566,7 @@ func TestParseUsageReadsClaudeCodeEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseUsage(captured) error = %v", err)
 	}
-	if basisPoints(u.FiveHour.Utilization) != 6000 || basisPoints(u.SevenDay.Utilization) != 5000 {
+	if basisPoints(u.FiveHour) != 6000 || basisPoints(u.SevenDay) != 5000 {
 		t.Errorf("parseUsage(captured) = %+v, want five_hour 0.6, seven_day 0.5", u)
 	}
 }
@@ -522,6 +574,7 @@ func TestParseUsageReadsClaudeCodeEvent(t *testing.T) {
 func TestParseUsageRejectsIncompleteReports(t *testing.T) {
 	for name, line := range map[string]string{
 		"empty":             ``,
+		"absent_share":      `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{},"seven_day":{"utilization":0}}}}`,
 		"another_event":     `{"type":"result"}`,
 		"no_seven_day":      `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.1}}}}`,
 		"negative":          `{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":-1},"seven_day":{"utilization":0.1}}}}`,
@@ -610,25 +663,14 @@ func TestWorkedBeforeFollowsTheFlowsColumnOrder(t *testing.T) {
 	}
 }
 
-func TestReadUsageReportsTheProbesOwnError(t *testing.T) {
-	run := func(_ context.Context, _ string, _ []string, _, stderr io.Writer) (int, error) {
-		_, _ = io.WriteString(stderr, "no work account token\n")
-		return 1, nil
-	}
-	_, err := readUsage(t.Context(), "claude-session-0", run)
-	if err == nil || !strings.Contains(err.Error(), "no work account token") {
-		t.Errorf("readUsage() error = %v, want it to carry the probe's stderr", err)
-	}
-}
-
 func TestPromoteRechecksTheChosenCardsGateBeforeClaiming(t *testing.T) {
 	f := promotable(t)
 	f.enqueue("c", backlogColumn, "medium", time.Now())
-	f.d.usage = func(context.Context, string) (claudeUsage, error) {
+	f.d.usage = func(context.Context) (claudeUsage, error) {
 		f.kaneo.mu.Lock()
 		defer f.kaneo.mu.Unlock()
 		f.kaneo.labels["c"] = append(f.kaneo.labels["c"], manualLabel) // marked manual meanwhile
-		return claudeUsage{FiveHour: usageWindow{Utilization: 0.1}, SevenDay: usageWindow{Utilization: 0.1}}, nil
+		return claudeUsage{FiveHour: 0.1, SevenDay: 0.1}, nil
 	}
 	if _, err := f.d.promote(t.Context(), false); !errors.Is(err, errHeld) {
 		t.Errorf("promote() error = %v, want a hold", err)

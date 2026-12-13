@@ -1,43 +1,32 @@
 package main
 
-// The work account's Claude usage, read through a session pod.
-
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"strings"
 	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	typedbatchv1 "k8s.io/client-go/kubernetes/typed/batch/v1"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	"sigs.k8s.io/yaml"
 )
 
-// usageProbe is the shell the usage exec runs. See usage.sh.
-//
-//go:embed usage.sh
-var usageProbe string
+//go:embed usage-job.yaml
+var usageJobTemplate []byte
 
-// streamExec runs argv in a pod with its output streamed to stdout and
-// stderr, and reports the exit code. As with execer, an error means the
-// command could not be run at all.
-type streamExec func(ctx context.Context, pod string, argv []string, stdout, stderr io.Writer) (int, error)
+type usageReader func(context.Context) (claudeUsage, error)
 
-// usageReader reports the work account's usage as seen from one pod.
-type usageReader func(ctx context.Context, pod string) (claudeUsage, error)
-
-// usageWindow is one rolling limit. Utilization is the share used, 0-1.
-type usageWindow struct {
-	Utilization float64 `json:"utilization"`
-	ResetsAt    int64   `json:"resetsAt"`
-}
-
-// claudeUsage is the two windows a promotion is gated on.
+// claudeUsage holds the share used in each rolling window, from 0 to 1.
 type claudeUsage struct {
-	FiveHour usageWindow
-	SevenDay usageWindow
+	FiveHour float64
+	SevenDay float64
 }
 
 // allows is true when both windows have more than minRemaining left. The
@@ -45,7 +34,7 @@ type claudeUsage struct {
 // decided the same way whatever the threshold, not by float rounding.
 func (u claudeUsage) allows(minRemaining float64) bool {
 	limit := basisPoints(1 - minRemaining)
-	return basisPoints(u.FiveHour.Utilization) < limit && basisPoints(u.SevenDay.Utilization) < limit
+	return basisPoints(u.FiveHour) < limit && basisPoints(u.SevenDay) < limit
 }
 
 func basisPoints(share float64) int64 { return int64(math.Round(share * 10000)) }
@@ -53,84 +42,89 @@ func basisPoints(share float64) int64 { return int64(math.Round(share * 10000)) 
 // parseUsage reads Claude Code's rate_limit_event line. A missing window is
 // an error, never zero usage: the promotion gate must fail closed.
 func parseUsage(line []byte) (claudeUsage, error) {
+	type window struct {
+		Utilization *float64 `json:"utilization"`
+	}
 	var event struct {
 		Type string `json:"type"`
 		Info struct {
 			Windows struct {
-				FiveHour *usageWindow `json:"five_hour"`
-				SevenDay *usageWindow `json:"seven_day"`
+				FiveHour window `json:"five_hour"`
+				SevenDay window `json:"seven_day"`
 			} `json:"unifiedWindows"`
 		} `json:"rate_limit_info"`
 	}
-	if err := json.Unmarshal(bytes.TrimSpace(line), &event); err != nil {
+	if err := json.Unmarshal(line, &event); err != nil {
 		return claudeUsage{}, fmt.Errorf("usage report: %w", err)
 	}
 	if event.Type != "rate_limit_event" {
 		return claudeUsage{}, fmt.Errorf("usage report is a %q event", event.Type)
 	}
-	w := event.Info.Windows
-	if w.FiveHour == nil || w.SevenDay == nil {
-		return claudeUsage{}, errors.New("usage report is missing the five_hour or seven_day window")
+	five, seven := event.Info.Windows.FiveHour.Utilization, event.Info.Windows.SevenDay.Utilization
+	if five == nil || seven == nil {
+		return claudeUsage{}, errors.New("usage report is missing five_hour or seven_day utilization")
 	}
 	// A share outside 0-1 most likely means the CLI changed units; failing
 	// loudly beats holding every day for a reason nobody sees.
-	for _, u := range []float64{w.FiveHour.Utilization, w.SevenDay.Utilization} {
+	for _, u := range []float64{*five, *seven} {
 		if u < 0 || u > 1 {
 			return claudeUsage{}, fmt.Errorf("usage report has utilization %v, want a share from 0 to 1", u)
 		}
 	}
-	return claudeUsage{FiveHour: *w.FiveHour, SevenDay: *w.SevenDay}, nil
+	return claudeUsage{FiveHour: *five, SevenDay: *seven}, nil
 }
 
-// maxUsageOutput bounds what the probe may write back: one JSON line.
-const maxUsageOutput = 64 << 10
-
-// readUsage runs the probe in pod through run and parses its output.
-func readUsage(ctx context.Context, pod string, run streamExec) (claudeUsage, error) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
-	var out bytes.Buffer
-	diagnostics := &keepFirst{n: maxProbeDiagnostics}
-	rc, err := run(ctx, pod, []string{"sh", "-c", usageProbe}, &limitedWriter{w: &out, n: maxUsageOutput}, diagnostics)
+// readUsage starts one short-lived Job. Its deadline and TTL also cover
+// dispatcher restarts and a lost response to Create.
+func readUsage(ctx context.Context, image imageReader, jobs typedbatchv1.JobInterface, pods typedcorev1.PodInterface) (claudeUsage, error) {
+	var probe batchv1.Job
+	if err := yaml.UnmarshalStrict(usageJobTemplate, &probe); err != nil {
+		return claudeUsage{}, fmt.Errorf("usage Job template: %w", err)
+	}
+	if len(probe.Spec.Template.Spec.Containers) != 1 {
+		return claudeUsage{}, errors.New("expected one container in usage Job template")
+	}
+	pinned, err := image.pinned(ctx)
 	if err != nil {
-		return claudeUsage{}, fmt.Errorf("usage probe in %s: %w", pod, err)
+		return claudeUsage{}, err
 	}
-	if rc != 0 {
-		return claudeUsage{}, fmt.Errorf("usage probe in %s exited %d: %q", pod, rc, strings.TrimSpace(diagnostics.buf.String()))
+	probe.Spec.Template.Spec.Containers[0].Image = pinned
+	createCtx, cancel := context.WithTimeout(ctx, apiTimeout)
+	job, err := jobs.Create(createCtx, &probe, metav1.CreateOptions{})
+	cancel()
+	if err != nil {
+		return claudeUsage{}, fmt.Errorf("create usage Job: %w", err)
 	}
-	return parseUsage(out.Bytes())
-}
 
-// maxProbeDiagnostics bounds how much of the probe's stderr a failure
-// carries into the log.
-const maxProbeDiagnostics = 2 << 10
-
-// keepFirst keeps the first n bytes written and quietly drops the rest: for
-// diagnostics, where a long message must not fail the command it describes.
-type keepFirst struct {
-	buf bytes.Buffer
-	n   int
-}
-
-func (k *keepFirst) Write(p []byte) (int, error) {
-	if room := k.n - k.buf.Len(); room > 0 {
-		_, _ = k.buf.Write(p[:min(len(p), room)]) // bytes.Buffer.Write never returns an error
+	// Ask only for this Job's pod, even when two replicas probe at once.
+	// The termination message is bounded by Kubernetes and needs no log access.
+	selector := batchv1.ControllerUidLabel + "=" + string(job.UID)
+	var usage claudeUsage
+	err = wait.PollUntilContextTimeout(ctx, 2*time.Second, 6*time.Minute, true, func(ctx context.Context) (bool, error) {
+		list, err := pods.List(ctx, metav1.ListOptions{LabelSelector: selector})
+		if err != nil || len(list.Items) == 0 {
+			return false, err
+		}
+		if len(list.Items) != 1 || !metav1.IsControlledBy(&list.Items[0], job) {
+			return false, errors.New("expected exactly one pod owned by the usage Job")
+		}
+		status := list.Items[0].Status
+		switch status.Phase {
+		case corev1.PodFailed:
+			return false, fmt.Errorf("probe failed (%s)", status.Reason)
+		case corev1.PodSucceeded:
+			for _, c := range status.ContainerStatuses {
+				if t := c.State.Terminated; c.Name == "usage" && t != nil && t.ExitCode == 0 {
+					usage, err = parseUsage([]byte(t.Message))
+					return err == nil, err
+				}
+			}
+			return false, errors.New("missing successful usage container")
+		}
+		return false, nil
+	})
+	if err != nil {
+		return claudeUsage{}, fmt.Errorf("usage Job %s: %w", job.Name, err)
 	}
-	return len(p), nil
-}
-
-// limitedWriter accepts writes until they would pass n bytes in total, then
-// fails that write, so a runaway probe ends the exec instead of growing the
-// dispatcher's memory.
-type limitedWriter struct {
-	w io.Writer
-	n int
-}
-
-func (l *limitedWriter) Write(p []byte) (int, error) {
-	if len(p) > l.n {
-		return 0, errors.New("output over limit")
-	}
-	l.n -= len(p)
-	return l.w.Write(p)
+	return usage, nil
 }

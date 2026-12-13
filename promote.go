@@ -44,9 +44,9 @@ type promotion struct {
 }
 
 // promote is one daily pass over every configured board. The boards share
-// the session pods, so "nothing is working" must hold on all of them, and the
+// worker capacity, so "nothing is working" must hold on all of them, and the
 // one card promoted is the best across all of them. Cheap checks run before
-// the pods are woken. It returns an errHeld error when it decides not to
+// the quota probe runs. It returns an errHeld error when it decides not to
 // promote, errPromotionRunning if another pass holds the lock, and any other
 // error for something it could not find out; it never promotes on a guess.
 // The returned promotion's usage is valid even when the error is not nil.
@@ -68,22 +68,23 @@ func (d *dispatcher) promote(ctx context.Context, dryRun bool) (promotion, error
 		return promotion{}, err
 	}
 
-	// The usage probe runs in a session pod, so the pods must be awake. The
-	// pod locks are the last word on idleness: a worker whose card a human
-	// moved away is still running.
-	if err := d.wake(ctx); err != nil {
-		return promotion{}, fmt.Errorf("wake: %w", err)
-	}
-	for _, pod := range routedPods() {
-		busy, err := d.podIsBusy(ctx, pod)
-		if err != nil {
-			return promotion{}, err
+	// During rollback, a session can still hold a stage lock after a
+	// manual board move. Job mode checks commands and Jobs in idleBacklogs.
+	if d.defaultBackend == sessionBackend {
+		if err := d.wake(ctx); err != nil {
+			return promotion{}, fmt.Errorf("wake: %w", err)
 		}
-		if busy {
-			return promotion{}, hold("%s is running a stage", pod)
+		for _, pod := range routedPods() {
+			busy, err := d.podIsBusy(ctx, pod)
+			if err != nil {
+				return promotion{}, err
+			}
+			if busy {
+				return promotion{}, hold("%s is running a stage", pod)
+			}
 		}
 	}
-	usage, err := d.usage(ctx, routes[authorColumn].pod())
+	usage, err := d.usage(ctx)
 	if err != nil {
 		return promotion{}, err
 	}
@@ -92,7 +93,7 @@ func (d *dispatcher) promote(ctx context.Context, dryRun bool) (promotion, error
 		return report, hold("work account has %.0f%% or less of a window left", d.minRemaining*100)
 	}
 
-	// Waking and probing take minutes. Check the boards and stages again so
+	// Probing can take minutes. Check the boards and stages again so
 	// the move acts on a fresh "nothing is working", not the one from before.
 	// Kaneo has no conditional writes, so a drag in the milliseconds left
 	// can still land beside the promoted card; the queue runs both in turn.
@@ -122,7 +123,7 @@ func (d *dispatcher) promote(ctx context.Context, dryRun bool) (promotion, error
 	}
 	_, err = next.scope.moveTicket(ctx, next.card.ID, backlogColumn, "backlog-promoted", *next.card.queueVisit, false)
 	if errors.Is(err, errCardChanged) || errors.Is(err, errWorkflowBlocked) {
-		// Someone moved the card while the pods woke, or an earlier move of it
+		// Someone moved the card during the probe, or an earlier move of it
 		// is unresolved. Both are expected, not failures; the reason says which.
 		return report, hold("%s not moved: %v", next.detail, err)
 	}
@@ -164,7 +165,7 @@ func (d *dispatcher) idleBacklogs(ctx context.Context) ([]projectBacklog, *corev
 	}
 	for _, column := range slices.Sorted(maps.Keys(routes)) {
 		st := routes[column]
-		err := d.stageAvailable(ctx, commands, "", st.name(), "")
+		err := d.stageAvailable(ctx, commands, "", st.name(), d.defaultBackend)
 		if errors.Is(err, errPodBusy) {
 			return nil, nil, hold("%s stage holds an open command", st.name())
 		}
@@ -378,7 +379,7 @@ func routedPods() []string {
 }
 
 // promoteHandler is the daily trigger, behind the same signature as the
-// sweep. `?dry` wakes the pods to read usage but claims and moves nothing.
+// sweep. `?dry` reads usage but claims and moves nothing.
 func (d *dispatcher) promoteHandler(w http.ResponseWriter, r *http.Request) {
 	if _, ok := d.verifiedBody(w, r); !ok {
 		return
@@ -400,7 +401,7 @@ func (d *dispatcher) runPromotion(ctx context.Context, dryRun bool) {
 	}
 	attrs := []any{"dry_run", dryRun}
 	if p.usage != nil {
-		attrs = append(attrs, "five_hour_used", p.usage.FiveHour.Utilization, "seven_day_used", p.usage.SevenDay.Utilization)
+		attrs = append(attrs, "five_hour_used", p.usage.FiveHour, "seven_day_used", p.usage.SevenDay)
 	}
 	switch {
 	case errors.Is(err, errHeld):

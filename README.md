@@ -335,8 +335,8 @@ The `kaneo-reconcile` CronJob remains the caller.
 `POST /promote`, behind the same signature as `/reconcile`, moves at most one
 backlog card to To Do per UTC day. The `kaneo-promote` CronJob in `claude-pods/`
 calls it once a day; the schedule is the on/off switch. A pass promotes only
-when all of these hold, in this order, so the pods are woken only when a card
-could move:
+when all of these hold, in this order, so only an eligible card triggers a quota
+probe.
 
 1. No stage holds an unacknowledged, transitional or unverified-merge command.
    An unreadable command record is an error, not a hold.
@@ -357,7 +357,8 @@ could move:
    requested, and the dispatcher requests none; recheck this when upgrading
    Kaneo, since a truncated history would make a worked card look fresh. A card with an unresolved move is logged at
    Error and passed over, so it cannot hold every later day.
-5. Every session pod's lock is free, after waking the set.
+5. During a rollback to session mode, the dispatcher wakes the set and checks
+   each stage lock. In Job mode the command and Job checks above suffice.
 6. The work account has more than `AUTOPROMOTE_MIN_REMAINING` (required; set in
    `config.yaml`) of both its five-hour and seven-day windows left, compared in
    whole basis points.
@@ -371,8 +372,8 @@ is the first across all configured boards by the same Urgent → No priority,
 oldest-first order the stage queues use, and moves through `backlog-promoted`.
 The author then picks it up through the ordinary webhook and sweep path.
 
-Waking and probing take minutes, so checks 1 and 2, and the chosen card's
-launch gate and label, are read again just before the move; the pods' locks reflect the moment they were probed. The pass then
+Probing can take minutes. The dispatcher repeats checks 1 and 2 and reads
+the chosen card’s launch gate and label again just before the move. The pass then
 claims the day, read at that moment, together with the chosen card, in the
 `kaneo-promotion` ConfigMap through a resourceVersion-conditional write. A
 claim never moves the day backwards, so a replica whose clock lags just past
@@ -389,22 +390,22 @@ replicas must never meet a key they cannot read. Whether a card was worked is
 not stored by the dispatcher at all: Kaneo's history is the record, so archiving
 `kaneo-commands` or rolling back the dispatcher cannot change it.
 
-Usage is read by `usage.sh` in the author pod: a one-line Haiku request through
-Claude Code with the work token, whose `rate_limit_event` reports both windows'
-utilization. A raw Messages API call with the subscription token is refused, so
-the dispatcher holds no Claude credential. The event format is undocumented;
-a probe that fails, omits a window or reports a share outside 0-1 is an error
-and nothing is promoted, so a format change shows up as daily
-`promotion failed` lines carrying the probe's own error output. The reading covers everything on the account,
-interactive sessions included. The probe costs a fraction of a cent of cached
-system prompt (about $0.003 measured).
+The dispatcher launches a short-lived `kaneo-usage-` Job on the same
+digest-pinned image as the workers. The probe uses only the work token
+and a temporary home. One Haiku request through Claude Code returns a
+`rate_limit_event` covering all work-account activity, including interactive
+sessions. The dispatcher lists pods by Job UID, verifies ownership and reads
+the successful container's termination message. A failed probe, missing
+utilization or share outside 0–1 stops promotion. Look for `promotion failed`
+in the dispatcher logs. The Job has a five-minute deadline and Kubernetes
+cleans it up two minutes after it finishes, even if the dispatcher restarts.
 
 `POST /promote` answers 202 with the body `promotion accepted`, which the
 CronJob checks: a dispatcher from before promotion also answers any POST with
 202, through its webhook route, and does nothing. Every outcome is one
 `promoted`, `promotion held` (with a reason) or `promotion failed` log line
-carrying the two utilizations. `?dry` wakes the pods and reads usage but
-neither claims the day nor moves anything; its `promoted` line, marked
+carrying both utilizations when available. `?dry` runs the same checks without
+claiming the day or moving a card. Its `promoted` line, marked
 `dry_run=true`, names the card it would have chosen.
 
 ## Worker-discovered dependencies
@@ -821,7 +822,7 @@ launch.sh      detached launch and worker acceptance handshake
 http.go        authenticated JSON requests and response validation
 reconcile.go   the sweep, and the GitHub questions it asks
 promote.go     the daily backlog promotion and its gates
-usage.go       the work account's usage, from usage.sh in a session pod
+usage.go       the work account’s quota check in usage-job.yaml
 workflow.go    dependency gates and durable sequential parent queues
 workflow_fsm.go looplab/fsm transition table, also used by make graph
 kube.go        exec, the StatefulSet wake and the task image read through
