@@ -1,0 +1,74 @@
+# The dispatcher fills in the pinned task image. Only the work account
+# is available here, with no worker credentials, commands or home PVC.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: kaneo-usage-
+  labels:
+    app: kaneo-usage
+spec:
+  backoffLimit: 0
+  # The CLI gets 120 seconds. Cold pulls have taken 34 minutes on k3s.
+  activeDeadlineSeconds: 2400
+  ttlSecondsAfterFinished: 120
+  template:
+    metadata:
+      labels:
+        app: kaneo-usage
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      containers:
+        - name: usage
+          imagePullPolicy: IfNotPresent
+          workingDir: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          env:
+            - name: HOME
+              value: /tmp
+            - name: CLAUDE_CODE_OAUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: claude-oauth
+                  key: oauth-token
+          # Only the rate-limit event goes back to the dispatcher. Keep
+          # the conversation out of logs and the CLI away from tools.
+          command: ["bash", "-ec"]
+          args:
+            - |
+              set -o pipefail
+              test -n "$CLAUDE_CODE_OAUTH_TOKEN"
+              timeout 120 claude -p "Reply with exactly: OK" --tools "" \
+                --no-session-persistence --model haiku --max-turns 1 \
+                --output-format stream-json --verbose |
+                jq -cse '
+                  select(.[-1] | .type == "result" and .is_error == false and
+                    (.subtype == null or .subtype == "" or .subtype == "success")) |
+                  map(select(.type == "rate_limit_event")) | last // empty |
+                  {type, rate_limit_info: {unifiedWindows: .rate_limit_info.unifiedWindows}}' \
+                  > /dev/termination-log

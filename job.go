@@ -55,6 +55,20 @@ var workerJobTemplate []byte
 // imageReader reads the image the task StatefulSet currently pins.
 type imageReader func(ctx context.Context) (string, error)
 
+// Both worker and usage Jobs run the image pinned by Argo CD.
+func (read imageReader) pinned(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
+	image, err := read(ctx)
+	if err != nil {
+		return "", fmt.Errorf("worker image: %w", err)
+	}
+	if !strings.Contains(image, "@sha256:") {
+		return "", fmt.Errorf("%s image %q is not digest-pinned", taskSet, image)
+	}
+	return image, nil
+}
+
 // taskBackend is the backend a card selects, or the deployment default. The
 // label is read at launch, so changing it affects the next attempt; the
 // attempt then records the backend it was issued on.
@@ -112,16 +126,9 @@ type jobLaunch struct {
 // its command is issued: the pinned image, the task as a label value, and
 // the template. See jobLaunch.
 func (d *dispatcher) prepareJob(ctx context.Context, task string) (jobLaunch, error) {
-	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
-	defer cancel()
-	image, err := d.workerImage(ctx)
+	image, err := d.workerImage.pinned(ctx)
 	if err != nil {
-		return jobLaunch{}, fmt.Errorf("worker image: %w", err)
-	}
-	// run-job.sh refuses the same: an attempt records the exact image it
-	// ran, and a build landing on :latest then changes only later attempts.
-	if !strings.Contains(image, "@sha256:") {
-		return jobLaunch{}, fmt.Errorf("%s image %q is not digest-pinned; refusing to launch an attempt on a mutable tag", taskSet, image)
+		return jobLaunch{}, err
 	}
 	if errs := validation.IsValidLabelValue(task); len(errs) > 0 {
 		return jobLaunch{}, fmt.Errorf("task %q cannot label a Job: %s", task, strings.Join(errs, "; "))
