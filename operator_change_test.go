@@ -157,8 +157,14 @@ func TestOperatorRevisionOfSequentialChild(t *testing.T) {
 					t.Fatalf("revision while author Job active: %d %s", w.Code, w.Body.String())
 				}
 				current, err := f.d.lastCommand(ctx, "a")
-				if err != nil || current == nil || current.Phase != "running" || current.Change != nil || f.status("a") != "needs-human-review" {
-					t.Fatal("live author displaced")
+				if err != nil {
+					t.Fatalf("read original author command: %v", err)
+				}
+				if current == nil {
+					t.Fatal("manual hold lost the author command")
+				}
+				if status := f.status("a"); current.ID != origin.ID || current.Phase != "running" || current.Change != nil || status != "needs-human-review" {
+					t.Fatalf("held author: id=%q (want %q), phase=%q, signed change=%t, status=%v", current.ID, origin.ID, current.Phase, current.Change != nil, status)
 				}
 				f.finishJobDelete(jobName(origin))
 			}
