@@ -6,8 +6,7 @@ Owned by me-myself-and-i.
 Kaneo posts a `task.status_changed` webhook here whenever a card changes
 column. Three columns start work - see `routes` in `dispatch.go`, which
 is the one place that table lives - and every other column is logged as
-a `noop`, which is the audit trail of every card movement. That table is
-the safety property. A move to `in-progress` cannot trigger the author again.
+a `noop`, which is the audit trail of every card movement. A move to `in-progress` cannot trigger the author again.
 The dispatcher owns board transitions in `ticket_fsm.go` and `workflow_fsm.go`.
 
 ## What a delivery goes through
@@ -93,13 +92,38 @@ and records without a backend remain readable. The dispatcher cannot check
 old session processes. An unfinished legacy attempt needs operator inspection
 before replacement. Unknown backends fail closed.
 
-Keep `KANEO_DEFAULT_BACKEND=job` during rollout because earlier binaries
-default to sessions. This binary rejects any other value. It has no session
-launcher, pod exec permission or StatefulSet access. To restore sessions,
-pause and drain admission, restore the workloads and compatible dispatcher
-revision and RBAC through GitOps, then verify the rollout before reopening.
-Follow the [operator runbook](https://github.com/ChristopherScot/homelab/blob/main/claude-pods/worker/CUTOVER.md).
-Changing an environment variable alone cannot restore a retired backend.
+### Restoring the last dual-backend revision
+
+Keep `KANEO_DEFAULT_BACKEND=job` during rollout. Earlier binaries default
+to sessions. This binary rejects any other setting and has no pod exec
+or StatefulSet access.
+
+1. From the operator workstation, set the pause annotation. Verify the
+   pause, drain all commands and workers, and resolve any uncertain merge or
+   revert. Save the runtime ConfigMaps and dispatcher pod UIDs privately.
+   Keep admission paused throughout recovery.
+2. If the StatefulSets have already been retired, first restore their GitOps
+   manifests, worker-capable images and secrets from homelab
+   `c2dff268c0a1d49bafa0cfefa6f8691565ad7dbf`. Stop interactive pods and
+   verify the six retained volumes are detached before restoring the sets.
+   Create both sets at zero replicas. Verify that `claude-task` has the
+   intended worker digest and `claude-session` has the old worker executable.
+   Never delete the retained claims. Remove the explicit replica count on
+   `claude-session` after creation so the legacy controller can scale it.
+3. Restore dispatcher source, config and generated manifests from
+   `b68126d6fdc79c662c56d411cf08d1240484b31e` through GitOps. Restore the
+   Role and ExternalSecret together, including access to the existing
+   `claude-pods/repos` Vault properties. Check SecretStore and ExternalSecret
+   readiness. Start with the Job default. The prior dispatcher image was
+   `ghcr.io/christopherscot/kaneo-dispatcher@sha256:9be429bd6bd42cbf901b08418be6d748774cee3ec37c34b663357ba8c1e40b60`.
+   Image Updater tracks `latest`. Verify the live digest against that image
+   or the successful recovery build and check its logged Git revision.
+4. Confirm Argo CD is Synced and Healthy, all previous dispatcher UIDs are
+   gone, and the dispatcher identity can read the pinned task StatefulSet.
+   If sessions are needed, change the default only with that compatible
+   release and check the new rollout again. Remove the pause and verify a
+   disposable unlabelled card, its Job or session receipt, and the existing
+   command history. Do not overwrite live state with a stale snapshot.
 
 ## Project configuration
 
@@ -133,7 +157,7 @@ five-minute sweep also covers every configured project.
 Every sweep validates each board before processing its cards. Missing boards,
 missing/duplicate required columns and card eligibility errors are reported with
 project IDs; another healthy project can still progress. Shared authentication,
-API cooldown, command-store uncertainty and worker locks remain shared. All
+API cooldown, command-store uncertainty and stage reservations remain shared. All
 projects compete for the same three stage slots using priority then FIFO.
 
 Project-sensitive operations use an immutable scope pointing to the shared

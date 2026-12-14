@@ -88,13 +88,9 @@ patches:
               port: 8080
               targetPort: 8080
 
-# The template's rolling update is kept. The hand-written Deployment
-# this replaces used Recreate because an in-memory busy set could not be
-# shared between two replicas. Nothing in this process guards a pod any
-# more: the scripts take a lock in the pod itself (take_pod_lock), so a
-# second dispatcher overlapping the first during a rollout can at worst
-# start a run that exits at once. Sequential workflow selections and move
-# claims are shared separately in the runtime kaneo-workflows ConfigMap.
+# Rolling updates can overlap. Replicas reserve commands using the
+# resource version of kaneo-commands. Each command names one Job.
+# kaneo-workflows holds the shared sequential workflow decisions.
 resources:
     cpuRequest: 10m
     memoryRequest: 32Mi

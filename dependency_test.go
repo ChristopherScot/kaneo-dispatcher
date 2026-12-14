@@ -82,6 +82,13 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 			if f.kaneo.tasks["a"]["status"] != "in-review" {
 				t.Fatal("moved while tester Job is still running")
 			}
+			cm, err = f.d.commandStore(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.d.stageAvailable(ctx, cm, "other", "test"); !errors.Is(err, errStageBusy) {
+				t.Fatalf("yielding tester lost its stage before the Job exited: %v", err)
+			}
 			f.finishJobDelete(job.Name)
 			if scenario == "proposal-lost-create" {
 				var failed sweep

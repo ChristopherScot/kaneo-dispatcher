@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -35,8 +35,8 @@ func TestWorkerJobTemplateMatchesHomelab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mustJSON(t, got) != mustJSON(t, &want) {
-		t.Fatal("worker-job.yaml differs from claude-pods/worker/job.yaml")
+	if diff := cmp.Diff(&want, got); diff != "" {
+		t.Fatalf("embedded worker Job differs from homelab (-want +got):\n%s", diff)
 	}
 }
 
@@ -69,19 +69,9 @@ func TestRenderMatchesRunJobScript(t *testing.T) {
 	// The one agreed difference: the script names the namespace, the
 	// dispatcher leaves it to its client.
 	got.Namespace = want.Namespace
-	gotJSON, wantJSON := mustJSON(t, got), mustJSON(t, &want)
-	if gotJSON != wantJSON {
-		t.Errorf("render differs from run-job.sh --render\n got: %s\nwant: %s", gotJSON, wantJSON)
+	if diff := cmp.Diff(&want, got); diff != "" {
+		t.Errorf("render differs from run-job.sh --render (-want +got):\n%s", diff)
 	}
-}
-
-func mustJSON(t *testing.T, v any) string {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
 }
 
 // testLaunch is a prepared launch on the embedded template and the test
@@ -299,7 +289,7 @@ func TestUnstartedJobIsReplacedOnlyOnceItIsGone(t *testing.T) {
 
 func TestUnfinishedLegacyAttemptPreventsReplacement(t *testing.T) {
 	f := newFixture(t)
-	f.stale(authorColumn)
+	f.enqueue("t1", authorColumn, "low", time.Now().Add(-5*time.Hour))
 	old := commandFor(t, f, authorColumn)
 	old.Backend = ""
 	old.IssuedAt = time.Now().Add(-24 * time.Hour)
@@ -311,7 +301,7 @@ func TestUnfinishedLegacyAttemptPreventsReplacement(t *testing.T) {
 	old.Phase = "finished"
 	f.saveRecord("t1", old)
 	f.reconcile(false)
-	if tasks := f.launchedTasks(); len(tasks) != 1 {
+	if tasks := f.launchedTasks(); !slices.Equal(tasks, []string{"other"}) {
 		t.Fatalf("finished session receipt blocked new work: %v", tasks)
 	}
 }

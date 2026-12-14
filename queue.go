@@ -85,8 +85,10 @@ func (d *dispatcher) stageAvailable(ctx context.Context, cm *corev1.ConfigMap, i
 		if command.Phase == "issued" && time.Since(command.IssuedAt) < d.unclaimed {
 			return errStageBusy
 		}
-		// An active Job reserves the stage beyond the claim timer.
-		if command.Phase == "running" || command.Phase == "issued" {
+		// A dependency handoff can arrive before the reporting Job exits.
+		// Keep the stage reserved until that worker is gone.
+		switch command.Phase {
+		case "running", "issued", dependencyPending:
 			err := d.checkWorkerJob(ctx, command, id != "")
 			if errors.Is(err, errWorkStarted) {
 				return errStageBusy
