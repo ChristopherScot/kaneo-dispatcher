@@ -75,7 +75,6 @@ func newCommandFSM(initial string) *fsm.FSM {
 		{Name: "redirect", Src: []string{basePending, "issued", "running"}, Dst: "reporting"},
 		{Name: "yield", Src: []string{"running"}, Dst: dependencyPending},
 		{Name: "yield-applied", Src: []string{dependencyPending}, Dst: "finished"},
-		{Name: "launch-rejected", Src: []string{"issued"}, Dst: "finished"},
 		{Name: "start", Src: []string{"issued"}, Dst: "starting"},
 		{Name: "started", Src: []string{"starting"}, Dst: "running"},
 		{Name: "report", Src: []string{"running"}, Dst: "reporting"},

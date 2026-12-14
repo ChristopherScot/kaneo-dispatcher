@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,20 +20,6 @@ import (
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
-// A stage is which pod runs which script when a card lands in a column.
-// The pod is named by ordinal, as the StatefulSet counts them, so a
-// route cannot name a pod the wake would not cover.
-type stage struct {
-	ordinal int
-	script  string
-}
-
-// pod is the session pod this stage runs in.
-func (s stage) pod() string { return sessionSet + "-" + strconv.Itoa(s.ordinal) }
-
-// name is the stage as commands record it: stage-author is "author".
-func (s stage) name() string { return strings.TrimPrefix(path.Base(s.script), "stage-") }
-
 // authorColumn is the column the author stage starts from. Named because
 // the sweep hands stranded cards back to this route by key.
 const authorColumn = "to-do"
@@ -45,43 +29,11 @@ const authorColumn = "to-do"
 const backlogColumn = "backlog"
 
 // routes maps dispatching columns to stages; other movements are audit-only.
-var routes = map[string]stage{
-	authorColumn: {0, "/usr/local/bin/stage-author"},
-	"in-review":  {2, "/usr/local/bin/stage-test"},
-	"mergeable":  {1, "/usr/local/bin/stage-merge"},
+var routes = map[string]string{
+	authorColumn: "author",
+	"in-review":  "test",
+	"mergeable":  "merge",
 }
-
-// wakeReplicas is one past the highest ordinal routes names: stages are
-// pinned to pods by ordinal and a StatefulSet cannot run ordinal 2
-// without 0 and 1. Derived so a fourth stage is one edit, not two.
-func wakeReplicas() int {
-	n := 0
-	for _, st := range routes {
-		n = max(n, st.ordinal+1)
-	}
-	return n
-}
-
-// busyProbe uses the same lock path as the workers. Exit 1 means contention.
-const busyProbe = `flock -n "${NIGHTLY_LOCK:-/tmp/nightly.lock}" true`
-
-// launchLine waits for the worker's lock acknowledgment while the accepted
-// stage continues detached. It is shared verbatim with the launch tests.
-//
-//go:embed launch.sh
-var launchLine string
-
-// execer runs argv in a session pod and reports its exit code. An error
-// means the command could not be run at all - the API server was
-// unreachable, the pod is gone - which is a different thing from it
-// running and exiting non-zero, and the callers treat the two
-// differently.
-type execer func(ctx context.Context, pod string, argv []string) (int, error)
-
-// waker scales the session StatefulSet up to wakeReplicas and returns
-// once every pod is ready, or with the reason it could not. It bounds
-// itself: see wakeTimeout in kube.go.
-type waker func(ctx context.Context) error
 
 // A dispatcher holds what one deployment of this service was configured
 // with. Everything is read once at startup: the secrets arrive as
@@ -89,7 +41,6 @@ type waker func(ctx context.Context) error
 // the Secret behind them changes, so a rotated credential reaches a
 // running pod by replacing it.
 type dispatcher struct {
-	defaultBackend string
 	operatorKeys   operatorKeys
 	owner          string                   // GitHub owner allowed for all worker stages
 	branchPrefix   string                   // a stage branches from the task id; the sweep looks it up
@@ -108,17 +59,14 @@ type dispatcher struct {
 	kaneoLimit     kaneoCooldown
 	sweepMu        sync.Mutex // prevent overlapping asynchronous sweeps
 	promoteMu      sync.Mutex // prevent overlapping promotions; separate so a sweep cannot cost the day's promotion
-	exec           execer
-	wake           waker
 	usage          usageReader
 	minRemaining   float64 // share of each Claude window that must remain for a promotion
 	now            func() time.Time
 	client         *http.Client
 
 	// inflight counts work started after a 202 was already sent, which
-	// is everything that talks to Kaneo, GitHub or a pod. main drains it
-	// on shutdown and the tests wait on it; a launched run is detached in
-	// the pod and outlives this process either way.
+	// includes Kaneo, GitHub and Kubernetes requests. Launched Jobs
+	// outlive this process.
 	inflight sync.WaitGroup
 }
 
@@ -167,19 +115,15 @@ func fromEnv() (*dispatcher, error) {
 	if err != nil || minRemaining < 0 || minRemaining >= 1 {
 		return nil, fmt.Errorf("AUTOPROMOTE_MIN_REMAINING must be a fraction in [0, 1)")
 	}
-	backend := envOr("KANEO_DEFAULT_BACKEND", sessionBackend)
-	if backend != sessionBackend && backend != jobBackend {
-		return nil, fmt.Errorf("KANEO_DEFAULT_BACKEND must be session or job, got %q", backend)
+	// Older binaries read this during rollout and default to sessions if unset.
+	if backend := envOr("KANEO_DEFAULT_BACKEND", jobBackend); backend != jobBackend {
+		return nil, fmt.Errorf("KANEO_DEFAULT_BACKEND must be job, got %q", backend)
 	}
 	pods, err := newPodClient(envOr("DISPATCH_NS", "claude-pods"))
 	if err != nil {
 		return nil, err
 	}
 	return &dispatcher{
-		// Same defaults and same variables as pod-common.sh, so a short
-		// repo: label and a branch name resolve the same way here as in
-		// the scripts.
-		defaultBackend: backend,
 		owner:          envOr("NIGHTLY_OWNER", "ChristopherScot"),
 		branchPrefix:   envOr("KANEO_BRANCH_PREFIX", "fix/"),
 		projects:       projects,
@@ -193,11 +137,9 @@ func fromEnv() (*dispatcher, error) {
 		ghToken:      os.Getenv("GITHUB_TOKEN"),
 		stale:        stale,
 		unclaimed:    unclaimed,
-		exec:         pods.exec,
 		stateMaps:    pods.maps,
 		jobs:         pods.jobs,
 		workerImage:  pods.image,
-		wake:         pods.wake,
 		usage:        pods.usage,
 		minRemaining: minRemaining,
 		client:       &http.Client{Timeout: 30 * time.Second},
@@ -304,7 +246,7 @@ func (d *dispatcher) detach(r *http.Request, work func(ctx context.Context)) {
 }
 
 var (
-	errPodBusy     = errors.New("pod busy")
+	errStageBusy   = errors.New("stage busy")
 	errCardChanged = errors.New("card changed before launch")
 	// A worker that recently started, an issued command inside its retry
 	// window, or a Job that is still present: each is one attempt that
@@ -312,38 +254,33 @@ var (
 	errWorkStarted = errors.New("a previous attempt still reserves this stage")
 )
 
-// stageBackend validates the queued repository and selects the backend from
-// the same label read that passed the manual gate.
-func (d *projectDispatcher) stageBackend(ctx context.Context, id, repo string) (string, error) {
+// validateStage checks the repository and execution labels using the same
+// snapshot that passed the workflow and manual gates.
+func (d *projectDispatcher) validateStage(ctx context.Context, id, repo string) error {
 	check := d.readWorkflow()
 	if err := check.settledGate(ctx, id); err != nil {
-		return "", err
+		return err
 	}
 	sameRepo, err := check.taskInRepository(ctx, id, repo)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if !sameRepo {
-		return "", errCardChanged
+		return errCardChanged
 	}
 	labels, err := check.taskLabels(ctx, id)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return d.backendFromLabels(labels)
+	return validateJobLabels(labels)
 }
 
-// runStage is one attempt at a card's stage, from either entry path: the
-// gates, the backend the card selects, the card re-read, the command, and
-// the launch on that backend. The session backend wakes the stage's pod and
-// execs into it; the Job backend creates a Job. Both issue the same command
-// with the same frozen prompt, and a worker on either reports the same way.
-func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage, c card, column string) error {
+// Both webhook and reconciliation issue a frozen command before creating its Job.
+func (d *projectDispatcher) runStage(ctx context.Context, repo string, st string, c card, column string) error {
 	if err := d.requireRepository(repo); err != nil {
 		return err
 	}
-	backend, err := d.stageBackend(ctx, c.ID, repo)
-	if err != nil {
+	if err := d.validateStage(ctx, c.ID, repo); err != nil {
 		return err
 	}
 	cm, err := d.commandStore(ctx)
@@ -353,29 +290,12 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	if dispatchPaused(cm) {
 		return blocked("dispatch paused")
 	}
-	previous, err := readCommand(cm, c.ID)
+	launch, err := d.prepareJob(ctx, c.ID)
 	if err != nil {
 		return err
 	}
-	// The stage's session pod is woken and its lock probed whenever this
-	// attempt or an unfinished previous one is a session attempt: the pod may
-	// still hold the previous attempt even when the card now selects a Job.
-	// A previous Job attempt is settled in issueCommand.
-	sessionAttemptOpen := previous != nil && previous.Phase != "finished" && previous.Backend == sessionBackend
-	probePod := backend == sessionBackend || sessionAttemptOpen
-	var launch jobLaunch
-	if backend == jobBackend {
-		if launch, err = d.prepareJob(ctx, c.ID); err != nil {
-			return err
-		}
-	}
-	// Wake every routed pod; the StatefulSet may be scaled to zero.
-	if probePod {
-		if err := d.wake(ctx); err != nil {
-			return fmt.Errorf("wake: %w", err)
-		}
-	}
-	// Waking can take minutes. A human may have moved the card meanwhile.
+	// Recheck the visit after preparing the Job. A human or another
+	// dispatcher may have acted since the board snapshot.
 	var current struct {
 		ID        string `json:"id"`
 		ProjectID string `json:"projectId"`
@@ -391,8 +311,6 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	if current.ID != c.ID || current.ProjectID != d.project || current.Status != column {
 		return errCardChanged
 	}
-	// A queued wake or duplicate delivery may arrive after another worker
-	// started. Re-read the durable signal before trying to launch again.
 	work, err := d.taskWork(ctx, c.ID, st)
 	if err != nil {
 		return err
@@ -403,69 +321,11 @@ func (d *projectDispatcher) runStage(ctx context.Context, repo string, st stage,
 	if !work.startedAt.IsZero() && time.Since(work.startedAt) < d.stale {
 		return errWorkStarted
 	}
-	if probePod {
-		busy, err := d.podIsBusy(ctx, st.pod())
-		if err != nil {
-			return err
-		}
-		if busy {
-			return errPodBusy
-		}
-	}
-	command, err := d.issueCommand(ctx, c.ID, repo, column, st, work, backend)
+	command, err := d.issueCommand(ctx, c.ID, repo, column, st, work)
 	if err != nil {
 		return err
 	}
-	if backend == jobBackend {
-		return d.launchJob(ctx, c, command, launch)
-	}
-	return d.launchSession(ctx, c, st, command)
-}
-
-// launchSession execs the stage script in its session pod and waits for the
-// worker to acknowledge its lock; the accepted run continues detached.
-func (d *projectDispatcher) launchSession(ctx context.Context, c card, st stage, command *workerCommand) error {
-	pod, repo := st.pod(), command.Repo
-	slog.Info("start", "project", d.project, "task", c.name(), "repo", repo, "pod", pod, "script", path.Base(st.script))
-	// The worker acknowledges its lock before continuing detached.
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	rc, err := d.exec(ctx, pod, []string{"sh", "-c", launchLine, st.script, c.ID, repo, command.ID})
-	if err != nil {
-		return fmt.Errorf("launch in %s: %w", pod, err)
-	}
-	if rc == 75 {
-		if err := d.rejectLaunch(ctx, c.ID, command.ID); err != nil {
-			return fmt.Errorf("release rejected launch: %w", err)
-		}
-		return errPodBusy
-	}
-	if rc != 0 {
-		return fmt.Errorf("launch in %s exited %d", pod, rc)
-	}
-	// "launched", not "finished": the run is detached and outlives this.
-	// The log in the pod and the card are where the outcome lives.
-	slog.Info("launched", "project", d.project, "task", c.name(), "repo", repo, "rc", rc)
-	return nil
-}
-
-// podIsBusy distinguishes lock contention from a failed probe. Neither
-// outcome permits launching; callers report probe failures as errors.
-func (d *dispatcher) podIsBusy(ctx context.Context, pod string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	rc, err := d.exec(ctx, pod, []string{"sh", "-c", busyProbe})
-	if err != nil {
-		return false, fmt.Errorf("probe %s: %w", pod, err)
-	}
-	switch rc {
-	case 0:
-		return false, nil
-	case 1:
-		return true, nil
-	default:
-		return false, fmt.Errorf("probe %s exited %d", pod, rc)
-	}
+	return d.launchJob(ctx, c, command, launch)
 }
 
 var repositorySlug = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$`)

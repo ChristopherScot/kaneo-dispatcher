@@ -68,22 +68,6 @@ func (d *dispatcher) promote(ctx context.Context, dryRun bool) (promotion, error
 		return promotion{}, err
 	}
 
-	// During rollback, a session can still hold a stage lock after a
-	// manual board move. Job mode checks commands and Jobs in idleBacklogs.
-	if d.defaultBackend == sessionBackend {
-		if err := d.wake(ctx); err != nil {
-			return promotion{}, fmt.Errorf("wake: %w", err)
-		}
-		for _, pod := range routedPods() {
-			busy, err := d.podIsBusy(ctx, pod)
-			if err != nil {
-				return promotion{}, err
-			}
-			if busy {
-				return promotion{}, hold("%s is running a stage", pod)
-			}
-		}
-	}
 	usage, err := d.usage(ctx)
 	if err != nil {
 		return promotion{}, err
@@ -165,9 +149,9 @@ func (d *dispatcher) idleBacklogs(ctx context.Context) ([]projectBacklog, *corev
 	}
 	for _, column := range slices.Sorted(maps.Keys(routes)) {
 		st := routes[column]
-		err := d.stageAvailable(ctx, commands, "", st.name(), d.defaultBackend)
-		if errors.Is(err, errPodBusy) {
-			return nil, nil, hold("%s stage holds an open command", st.name())
+		err := d.stageAvailable(ctx, commands, "", st)
+		if errors.Is(err, errStageBusy) {
+			return nil, nil, hold("%s stage holds an open command", st)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -333,7 +317,11 @@ func (d *projectDispatcher) promotionCandidate(ctx context.Context, entry queued
 	if err := d.workflowGate(ctx, c.ID); err != nil {
 		return queuedCard{}, err
 	}
-	if _, err := d.taskBackend(ctx, c.ID); err != nil {
+	labels, err := d.taskLabels(ctx, c.ID)
+	if err != nil {
+		return queuedCard{}, err
+	}
+	if err := validateJobLabels(labels); err != nil {
 		return queuedCard{}, err
 	}
 	repo, ok, err := d.repoForTask(ctx, c.ID)
@@ -366,16 +354,6 @@ func (d *dispatcher) clockNow() time.Time {
 		return time.Now()
 	}
 	return d.now()
-}
-
-// routedPods is every pod a stage runs in, once each.
-func routedPods() []string {
-	var pods []string
-	for _, st := range routes {
-		pods = append(pods, st.pod())
-	}
-	slices.Sort(pods)
-	return slices.Compact(pods)
 }
 
 // promoteHandler is the daily trigger, behind the same signature as the

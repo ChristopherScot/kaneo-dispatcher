@@ -253,42 +253,16 @@ func makeDurableDirs(path string) error {
 	return syncDir(filepath.Dir(path))
 }
 
-func acquireLock(path, ack string) (*os.File, error) {
+func acquireLock(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) {
-			_ = acknowledge(ack, "busy")
-		}
 		return nil, fmt.Errorf("pod lock: %w", err)
 	}
-	// The pod preStop hook creates this before signalling workers. Check
-	// under the lock so a queued launch cannot start during shutdown.
-	if _, err := os.Stat(path + ".stopping"); !errors.Is(err, os.ErrNotExist) {
-		_ = f.Close()
-		if err != nil {
-			return nil, err
-		}
-		_ = acknowledge(ack, "busy")
-		return nil, fmt.Errorf("pod shutting down")
-	}
-	if err = acknowledge(ack, "accepted"); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
 	return f, nil
-}
-func acknowledge(path, value string) error {
-	if path == "" {
-		return nil
-	}
-	if err := os.WriteFile(path+".tmp", []byte(value+"\n"), 0600); err != nil {
-		return err
-	}
-	return os.Rename(path+".tmp", path)
 }
 
 // Avoid propagating worker RPC credentials or API billing overrides to tools.

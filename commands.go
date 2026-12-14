@@ -47,13 +47,8 @@ type workerCommand struct {
 	MergeSHA            string             `json:"mergeSHA,omitempty"`
 	ID                  string             `json:"id"`
 	Repo                string             `json:"repo"`
-	// Backend is where this attempt was launched: "job" for a worker Job,
-	// "session" for a session pod. Records from before the field existed,
-	// and records an older dispatcher rewrote during a rollout, carry none in
-	// the store; readCommand reads those as session attempts, the direction
-	// that probes a pod rather than skipping it (settleJob says why that is
-	// safe for a Job attempt too), so a loaded record always names its
-	// backend.
+	// New commands always run as Jobs. Preserve completed session receipts,
+	// including records written before the backend field existed.
 	Backend   string    `json:"backend,omitempty"`
 	Stage     string    `json:"stage"`
 	Phase     string    `json:"phase"`
@@ -142,16 +137,13 @@ func readCommand(cm *corev1.ConfigMap, id string) (*workerCommand, error) {
 	return &command, nil
 }
 
-// issueCommand records one attempt at a stage for the given backend. The
-// record is what a worker on either backend fetches its frozen prompt by,
-// and what every later report is fenced against. It settles a previous Job
-// attempt itself; the caller must already have probed the stage's session
-// pod lock when the previous attempt was a session one, as runStage does.
-func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column string, st stage, work workState, backend string) (*workerCommand, error) {
+// issueCommand reserves one attempt and its frozen prompt. Never replace
+// an unfinished legacy attempt, whose former process we cannot observe.
+func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column string, st string, work workState) (*workerCommand, error) {
 	if err := d.requireRepository(repo); err != nil {
 		return nil, err
 	}
-	if !d.flow.ticketFSM(column).Can(st.name() + "-started") {
+	if !d.flow.ticketFSM(column).Can(st + "-started") {
 		return nil, fmt.Errorf("stage cannot start in %s", column)
 	}
 	cm, err := d.commandStore(ctx)
@@ -163,6 +155,9 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 		return nil, err
 	}
 	if old != nil && old.Phase != "finished" {
+		if old.Backend != jobBackend {
+			return nil, blocked("cannot replace legacy session command %s; inspect before recovery", old.ID)
+		}
 		if err := d.checkCommandScope(id, old); err != nil {
 			return nil, err
 		}
@@ -189,7 +184,7 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 			return nil, err
 		}
 	}
-	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Backend: backend, Stage: st.name(), Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
+	command := &workerCommand{Project: d.project, Flow: d.flow.name, FlowVersion: d.flow.version, ID: rand.Text(), Repo: repo, Backend: jobBackend, Stage: st, Phase: "issued", Column: column, Visit: work.enteredAt, IssuedAt: time.Now().UTC()}
 	// Re-read the live repo and both revisions even for an interrupted redirect.
 	// Reuse its identity for idempotent notes until the move has actually landed.
 	if retryBase && old.Repo == repo {
@@ -246,12 +241,8 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 	// Validate eligibility again before either reserving work or moving a
 	// ticket whose evidence requires a hold.
 	_, generation := d.kaneoLimit.state()
-	currentBackend, err := d.stageBackend(ctx, id, repo)
-	if err != nil {
+	if err := d.validateStage(ctx, id, repo); err != nil {
 		return nil, err
-	}
-	if currentBackend != backend {
-		return nil, errCardChanged
 	}
 	task, err := d.workflowTask(ctx, id)
 	if err != nil {
@@ -277,29 +268,6 @@ func (d *projectDispatcher) issueCommand(ctx context.Context, id, repo, column s
 		return nil, d.redirectBase(ctx, cm, command, id, stale)
 	}
 	return command, nil
-}
-
-func (d *dispatcher) rejectLaunch(ctx context.Context, id, commandID string) error {
-	cm, err := d.commandStore(ctx)
-	if err != nil {
-		return err
-	}
-	command, err := readCommand(cm, id)
-	if err != nil {
-		return err
-	}
-	if command == nil || command.ID != commandID || command.Phase != "issued" {
-		return nil
-	}
-	command.Phase, err = fsmEvent(ctx, newCommandFSM(command.Phase), "launch-rejected")
-	if err != nil {
-		return err
-	}
-	command.Outcome = "launch-rejected"
-	if command.Prompt != nil {
-		command.Prompt.Payload = ""
-	}
-	return d.saveCommandRecord(ctx, cm, id, command)
 }
 
 // A move is prepared from fresh board facts before its one-shot intent is
@@ -825,7 +793,7 @@ func (d *projectDispatcher) finishReportedMerge(ctx context.Context, cm *corev1.
 
 // commandWork supplements old activity receipts during rollout. The stored
 // start belongs to exactly one column visit; moving away and back invalidates it.
-func (d *projectDispatcher) commandWork(ctx context.Context, id string, st stage, work workState) (workState, error) {
+func (d *projectDispatcher) commandWork(ctx context.Context, id string, st string, work workState) (workState, error) {
 	cm, err := d.commandStore(ctx)
 	if err != nil {
 		return work, err
@@ -839,7 +807,7 @@ func (d *projectDispatcher) commandWork(ctx context.Context, id string, st stage
 			return work, err
 		}
 	}
-	if command != nil && command.Phase == "running" && command.Stage == st.name() && command.Visit.Equal(work.enteredAt) && command.StartedAt.After(work.startedAt) {
+	if command != nil && command.Phase == "running" && command.Stage == st && command.Visit.Equal(work.enteredAt) && command.StartedAt.After(work.startedAt) {
 		work.startedAt = command.StartedAt
 	}
 	return work, nil
@@ -968,7 +936,7 @@ func (d *dispatcher) writeCommandRecord(ctx context.Context, cm *corev1.ConfigMa
 			return blocked("dispatch paused")
 		}
 		if command, ok := value.(*workerCommand); ok && command.Phase == "issued" {
-			if err := d.stageAvailable(ctx, cm, key, command.Stage, command.Backend); err != nil {
+			if err := d.stageAvailable(ctx, cm, key, command.Stage); err != nil {
 				return err
 			}
 		}

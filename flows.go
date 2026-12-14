@@ -25,9 +25,9 @@ func resolveFlow(name string, version int) (dispatchFlow, error) {
 	return dispatchFlow{name: name, version: version}, nil
 }
 
-func (dispatchFlow) routes() map[string]stage          { return routes }
-func (dispatchFlow) sweep(column string) (stage, bool) { return sweeps(column) }
-func (dispatchFlow) ticketFSM(column string) *fsm.FSM  { return newTicketFSM(column) }
+func (dispatchFlow) routes() map[string]string          { return routes }
+func (dispatchFlow) sweep(column string) (string, bool) { return sweeps(column) }
+func (dispatchFlow) ticketFSM(column string) *fsm.FSM   { return newTicketFSM(column) }
 func (dispatchFlow) nextWorkflow(ctx context.Context, state workflow, seen workflowObservation) (workflowDecision, error) {
 	return nextWorkflow(ctx, state, seen)
 }

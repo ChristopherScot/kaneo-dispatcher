@@ -84,9 +84,8 @@ func (r *runner) author(ctx context.Context) error {
 // its caller's context and budget, including dispatcher rate-limit waits.
 // Callers always call cancel.
 //
-// The session pod's preStop hook (homelab) sends SIGTERM and waits for the
-// worker's lock inside a 180s termination grace period. Every budget a stage
-// spends after cancellation, in sequence, must fit inside it.
+// The Job worker receives SIGTERM directly as PID 1. All post-cancellation
+// steps together must fit within the pod's 180-second termination grace.
 func shutdownBudget(ctx context.Context, runErr error, budget time.Duration) (bounded context.Context, cancel context.CancelFunc, _ error) {
 	if ctx.Err() == nil {
 		return ctx, func() {}, runErr

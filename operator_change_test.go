@@ -41,7 +41,7 @@ func TestOperatorRevisionOfSequentialChild(t *testing.T) {
 				if err != nil {
 					return nil, err
 				}
-				return f.d.issueCommand(ctx, "a", repo, column, st, work, sessionBackend)
+				return f.d.issueCommand(ctx, "a", repo, column, st, work)
 			}
 			mustIssue := func(column string) *workerCommand {
 				t.Helper()

@@ -1,6 +1,5 @@
 digraph fsm {
     "base-pending" -> "reporting" [ label = "redirect" ];
-    "issued" -> "finished" [ label = "launch-rejected" ];
     "issued" -> "reporting" [ label = "redirect" ];
     "issued" -> "starting" [ label = "start" ];
     "reporting" -> "finished" [ label = "reported" ];

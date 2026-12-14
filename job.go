@@ -1,13 +1,5 @@
 package main
 
-// The Job backend runs one issued command as one Kubernetes Job on the task
-// image, on a pod that owns nothing durable. The session backend in
-// dispatch.go execs into a role-pinned session pod. A card may override the
-// configured default with a label, and the backend it ran on is
-// recorded on its command. What the two backends share - command ownership,
-// attempt fencing, the frozen prompt, every gate - lives in runStage and
-// issueCommand; only the launch and the settle differ.
-
 import (
 	"context"
 	_ "embed"
@@ -28,14 +20,8 @@ const (
 	sessionBackend = "session"
 	jobBackend     = "job"
 
-	// backendLabelPrefix selects a card's execution backend, as repo: names
-	// its repository. It applies to the next command on that card.
-	backendLabelPrefix = "backend:"
-
-	// taskSet is the StatefulSet whose pinned image a worker Job runs.
-	// argocd-image-updater writes the digest there, and the dispatcher
-	// reads it and nothing else: the set is never scaled or exec'd into.
-	taskSet = "claude-task"
+	// Argo CD pins the worker image on this credential-free Deployment.
+	taskImageCache = "claude-task-image-cache"
 
 	// apiTimeout bounds each Job backend call to the API server, as
 	// loadStateMap bounds the ConfigMap reads: the sweep holds its lock
@@ -43,16 +29,13 @@ const (
 	apiTimeout = 30 * time.Second
 )
 
-// workerJobTemplate is claude-pods/worker/job.yaml from the homelab
-// repository, byte for byte: the agreed worker spec. The dispatcher fills in
-// the one attempt the way run-job.sh there does. CI holds the two copies
-// equal (TestWorkerJobTemplateMatchesHomelab), so a change to the spec is a
-// change to both repositories and a dispatcher rollout.
+// CI checks this Job spec against claude-pods/worker/job.yaml in homelab.
+// Only the per-attempt values filled by render may vary.
 //
 //go:embed worker-job.yaml
 var workerJobTemplate []byte
 
-// imageReader reads the image the task StatefulSet currently pins.
+// imageReader reads the worker image from the cache Deployment.
 type imageReader func(ctx context.Context) (string, error)
 
 // Both worker and usage Jobs run the image pinned by Argo CD.
@@ -63,45 +46,21 @@ func (read imageReader) pinned(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("worker image: %w", err)
 	}
-	if !strings.Contains(image, "@sha256:") {
-		return "", fmt.Errorf("%s image %q is not digest-pinned", taskSet, image)
+	if name, digest, ok := strings.Cut(image, "@"); !ok || name == "" || !imageDigest.MatchString(digest) {
+		return "", fmt.Errorf("%s image %q is not digest-pinned", taskImageCache, image)
 	}
 	return image, nil
 }
 
-// taskBackend is the backend a card selects, or the deployment default. The
-// label is read at launch, so changing it affects the next attempt; the
-// attempt then records the backend it was issued on.
-func (d *dispatcher) taskBackend(ctx context.Context, id string) (string, error) {
-	labels, err := d.taskLabels(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	return d.backendFromLabels(labels)
-}
-
-func (d *dispatcher) backendFromLabels(labels []string) (string, error) {
-	backend := ""
+// An explicit backend label is a constraint. Never run a card requesting
+// the retired session backend (or a backend we do not recognize) as a Job.
+func validateJobLabels(labels []string) error {
 	for _, label := range labels {
-		value, found := strings.CutPrefix(label, backendLabelPrefix)
-		if !found {
-			continue
+		if value, ok := strings.CutPrefix(label, "backend:"); ok && value != jobBackend {
+			return blocked("unsupported execution label %q", label)
 		}
-		if value != sessionBackend && value != jobBackend {
-			return "", blocked("label %q names no execution backend", label)
-		}
-		if backend != "" && backend != value {
-			return "", blocked("card selects more than one execution backend")
-		}
-		backend = value
 	}
-	if d.defaultBackend == jobBackend && backend == sessionBackend {
-		return "", blocked("backend:session conflicts with the deployment Job backend")
-	}
-	if backend == "" {
-		backend = d.defaultBackend
-	}
-	return backend, nil
+	return nil
 }
 
 // jobName is the Job that runs a command: kaneo-<stage>-<command>, the ID
@@ -143,7 +102,7 @@ func (d *dispatcher) prepareJob(ctx context.Context, task string) (jobLaunch, er
 // parseWorkerJob decodes the embedded template and checks the shape render
 // fills in: one worker container, and labels on the Job and its pod. The
 // template is a build-time constant, so a failure here is a build defect
-// that fails every opted-in card's launch loudly, not a condition to handle.
+// that fails every launch loudly, not a condition to handle.
 func parseWorkerJob() (*batchv1.Job, error) {
 	var job batchv1.Job
 	if err := yaml.UnmarshalStrict(workerJobTemplate, &job); err != nil {
@@ -181,10 +140,8 @@ func (l jobLaunch) render(command *workerCommand) *batchv1.Job {
 	return job
 }
 
-// launchJob creates the command's Job. The record already exists, so the
-// worker can fetch its prompt the moment the pod starts; there is no
-// acknowledgment to wait for, as the session launch has, because the Job's
-// existence is the acknowledgment and its start report is the next signal.
+// A worker can fetch its prompt as soon as the pod starts. Its start
+// report acknowledges the command independently of the create response.
 func (d *projectDispatcher) launchJob(ctx context.Context, c card, command *workerCommand, launch jobLaunch) error {
 	job := launch.render(command)
 	slog.Info("start", "project", d.project, "task", c.name(), "repo", command.Repo, "backend", jobBackend, "job", job.Name)
@@ -199,15 +156,8 @@ func (d *projectDispatcher) launchJob(ctx context.Context, c card, command *work
 	return nil
 }
 
-// settleJob is the Job backend's answer to the session pod's lock probe:
-// may anything from this command's attempt still write to the task branch?
-// Only a Job that is gone says no, and that is the one state accepted here;
-// any other returns errWorkStarted. A finished Job is deleted on the way.
-//
-// A session command has no Job and costs one NotFound, so the check is safe
-// on any unfinished command whatever its recorded backend, which is what
-// keeps a Job attempt safe after an older dispatcher rewrote its record
-// without the field (see workerCommand.Backend).
+// Only a missing Job proves an unreported attempt has stopped. Request
+// foreground deletion of terminal Jobs and wait for a later observation.
 func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) error {
 	return d.checkWorkerJob(ctx, command, true)
 }
@@ -217,6 +167,9 @@ func (d *dispatcher) settleJob(ctx context.Context, command *workerCommand) erro
 func (d *dispatcher) checkWorkerJob(ctx context.Context, command *workerCommand, cleanup bool) error {
 	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
 	defer cancel()
+	if command.Backend != jobBackend {
+		return blocked("cannot verify legacy session command %s; inspect before recovery", command.ID)
+	}
 	name := jobName(command)
 	job, err := d.jobs.Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -225,9 +178,7 @@ func (d *dispatcher) checkWorkerJob(ctx context.Context, command *workerCommand,
 	if err != nil {
 		return fmt.Errorf("check worker Job %s: %w", name, err)
 	}
-	// A running Job is left to finish or to be deleted by hand, as a held
-	// session lock is. Its worker may not have started: a pod that cannot
-	// pull its image holds its card the same way until it is inspected.
+	// An unscheduled or image-pulling pod still owns its command.
 	if !jobFinished(job) {
 		return fmt.Errorf("%w: worker Job %s is active", errWorkStarted, name)
 	}

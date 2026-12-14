@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/ChristopherScot/kaneo-dispatcher/internal/worker"
 )
 
 func TestUnsignedPostIsRefused(t *testing.T) {
@@ -68,7 +65,7 @@ func TestInertColumnIsLoggedNotDispatched(t *testing.T) {
 		t.Fatalf("inert column = %d, want 202", w.Code)
 	}
 	f.wantLog(`msg=noop task=T-1 column=in-progress`)
-	f.wantUntouched()
+	f.wantNoLaunch()
 	if n := f.kaneo.calls(); n != 0 {
 		t.Errorf("an inert column looked up labels (%d Kaneo calls)", n)
 	}
@@ -89,147 +86,29 @@ func TestUnparseableBodyIsAcceptedAndLogged(t *testing.T) {
 	f.wantLog(`reason="unparseable body"`)
 }
 
-func TestDispatchingColumnLaunchesTheStageInItsPod(t *testing.T) {
+func TestWebhookUsesTaskIDForWorkAndTicketIDForLogs(t *testing.T) {
 	f := newFixture(t)
 	f.kaneo.labels["t2"] = []string{"bug", "repo:testrepo"}
 	if w := f.signed("/", `{"event":"task.status_changed","task":{"id":"t2","ticketId":"CLA-22"},"data":{"newStatus":"to-do"}}`); w.Code != http.StatusAccepted {
 		t.Fatalf("got %d, want 202", w.Code)
 	}
-	l := f.pods.launches()
-	if len(l) != 1 {
-		t.Fatalf("launches = %v, want exactly one", l)
+	jobs := f.workerJobs()
+	if len(jobs) != 1 {
+		t.Fatalf("got %d Jobs, want one", len(jobs))
 	}
-	if l[0].pod != "claude-session-0" {
-		t.Errorf("launched in %s, want claude-session-0 for to-do", l[0].pod)
+	job := jobs[0]
+	want := []string{"author", "t2", "TestOwner/testrepo", job.Labels["kaneo/command"]}
+	if args := job.Spec.Template.Spec.Containers[0].Args; !slices.Equal(args, want) {
+		t.Errorf("args = %q, want %q", args, want)
 	}
-	// The script, the raw task id and the resolved repo arrive as
-	// positional arguments, so none is spliced into shell text. The repo
-	// is there because stage-author refuses a named task without one.
-	want := []string{"sh", "-c", launchLine, "/usr/local/bin/stage-author", "t2", "TestOwner/testrepo"}
-	if len(l[0].argv) != len(want)+1 || !slices.Equal(l[0].argv[:len(want)], want) || l[0].argv[len(want)] == "" {
-		t.Errorf("argv = %q, want %q", l[0].argv, want)
-	}
-	f.wantLog("msg=start project=proj task=CLA-22 repo=TestOwner/testrepo pod=claude-session-0 script=stage-author")
-	f.wantLog("msg=launched project=proj task=CLA-22 repo=TestOwner/testrepo rc=0")
-}
-
-// The set sleeps at 0 replicas when idle, so the busy probe would fail
-// against a pod that does not exist and read as busy forever. The wake
-// comes first, once, and only when there is something to launch.
-func TestSessionPodsAreWokenBeforeTheBusyProbe(t *testing.T) {
-	f := newFixture(t)
-	f.kaneo.labels["t2"] = []string{"repo:testrepo"}
-	f.signed("/", move("t2", "to-do"))
-	want := []string{"wake", "exec", "exec"} // the wake, the probe, the launch
-	if got := f.pods.actions(); !slices.Equal(got, want) {
-		t.Errorf("actions = %q, want %q", got, want)
-	}
-	if len(f.pods.launches()) != 1 {
-		t.Error("the stage was not launched after the wake")
-	}
-}
-
-// A wake that fails must be reported as such, not as "cannot read
-// labels" or as a busy pod, and nothing may be exec'd into a set that
-// never came up.
-func TestFailedWakeIsLoggedAndNothingIsExecd(t *testing.T) {
-	f := newFixture(t)
-	f.pods.wakeErr = errors.New("claude-session not ready after 10m0s of waking (1 of 3 ready)")
-	f.kaneo.labels["t2"] = []string{"repo:testrepo"}
-	f.signed("/", move("t2", "to-do"))
-	if calls := f.pods.all(); len(calls) != 0 {
-		t.Errorf("exec'd into a set that did not wake: %v", calls)
-	}
-	f.wantLog(`card="proj: t2: wake: claude-session not ready after 10m0s of waking (1 of 3 ready)"`)
-}
-
-// Stages are pinned to pods by ordinal, so the wake must cover the
-// highest ordinal any route names, and it is derived from routes so a
-// fourth stage cannot be added without being woken.
-func TestWakeCoversEveryRoutedPod(t *testing.T) {
-	if got := wakeReplicas(); got != 3 {
-		t.Errorf("wakeReplicas() = %d, want 3 for claude-session-0..2", got)
-	}
-	if got := (stage{ordinal: 2}).pod(); got != "claude-session-2" {
-		t.Errorf("stage 2 runs in %q, want claude-session-2", got)
-	}
-}
-
-func TestEachColumnRoutesToItsOwnPod(t *testing.T) {
-	for _, tc := range []struct {
-		column, pod, script string
-	}{
-		{"to-do", "claude-session-0", "/usr/local/bin/stage-author"},
-		{"in-review", "claude-session-2", "/usr/local/bin/stage-test"},
-		{"mergeable", "claude-session-1", "/usr/local/bin/stage-merge"},
-	} {
-		t.Run(tc.column, func(t *testing.T) {
-			f := newFixture(t)
-			f.kaneo.labels["t"] = []string{"repo:testrepo"}
-			if tc.column != "to-do" {
-				pr := openPR("abc")[0]
-				pr["head"].(map[string]any)["ref"] = "fix/t"
-				f.github.prs["TestOwner:fix/t"] = []map[string]any{pr}
-			}
-			f.signed("/", move("t", tc.column))
-			l := f.pods.launches()
-			if len(l) != 1 || l[0].pod != tc.pod || l[0].argv[3] != tc.script {
-				t.Errorf("%s launched %v, want %s running %s", tc.column, l, tc.pod, tc.script)
-			}
-		})
-	}
-}
-
-func TestBusyProbeRunsInTheStagePodBeforeTheLaunch(t *testing.T) {
-	f := newFixture(t)
-	f.kaneo.labels["t2"] = []string{"repo:testrepo"}
-	f.signed("/", move("t2", "to-do"))
-	calls := f.pods.all()
-	if len(calls) != 2 {
-		t.Fatalf("calls = %v, want the busy probe then the launch", calls)
-	}
-	want := []string{"sh", "-c", busyProbe}
-	if calls[0].pod != "claude-session-0" || !slices.Equal(calls[0].argv, want) {
-		t.Errorf("first call = %v, want %q in claude-session-0", calls[0], want)
-	}
-}
-
-// The remote probe and the Go worker must share the lock, override included.
-func TestBusyProbeLocksWhatTheWorkerLocks(t *testing.T) {
-	lockExpr := `"${NIGHTLY_LOCK:-` + worker.DefaultLock + `}"`
-	if !strings.Contains(busyProbe, lockExpr) {
-		t.Fatalf("busyProbe = %q does not lock %s", busyProbe, lockExpr)
-	}
-}
-
-func TestBusyPodIsNotGivenASecondRun(t *testing.T) {
-	f := newFixture(t)
-	f.pods.busy = true
-	f.kaneo.labels["t2"] = []string{"repo:testrepo"}
-	f.signed("/", move("t2", "to-do"))
-	f.wantNoLaunch()
-	f.wantLog(`card="proj: t2: pod busy"`)
-}
-
-// A failed probe must not read as idle: starting a second agent on a
-// live clone is the one thing the guard exists to prevent.
-func TestUnansweredBusyProbeReportsAnError(t *testing.T) {
-	f := newFixture(t)
-	f.pods.fail = errors.New("the API server is away")
-	f.kaneo.labels["t2"] = []string{"repo:testrepo"}
-	f.signed("/", move("t2", "to-do"))
-	f.wantNoLaunch()
-	f.wantLog("reconcile error")
-	f.wantLog("probe claude-session-0")
-
+	f.wantLog("msg=launched project=proj task=CLA-22 repo=TestOwner/testrepo backend=job job=" + job.Name)
 }
 
 func TestOutsideOwnerRepoIsSkipped(t *testing.T) {
 	f := newFixture(t)
 	f.kaneo.labels["t2"] = []string{"repo:Other/elsewhere"}
 	f.signed("/", move("t2", "to-do"))
-	// A skipped card must not wake the set either: a skip costs nothing.
-	f.wantUntouched()
+	f.wantNoLaunch()
 	f.wantLog("outside allowed owner TestOwner/*")
 }
 
@@ -339,43 +218,28 @@ func TestWebhookAcceptsAnyPath(t *testing.T) {
 	if w := f.signed("/kaneo/hook", move("t2", "to-do")); w.Code != http.StatusAccepted {
 		t.Errorf("POST /kaneo/hook = %d, want 202", w.Code)
 	}
-	if len(f.pods.launches()) != 1 {
+	if len(f.launchedTasks()) != 1 {
 		t.Error("a delivery on a sub-path did not dispatch")
 	}
 }
 
-func TestNonzeroLaunchIsAnError(t *testing.T) {
-	f := newFixture(t)
-	f.kaneo.labels["t1"] = []string{"repo:testrepo"}
-	f.kaneo.tasks["t1"] = map[string]any{"id": "t1", "projectId": "proj", "status": authorColumn}
-	f.d.exec = func(ctx context.Context, pod string, argv []string) (int, error) {
-		if argv[2] == launchLine {
-			return 7, nil
-		}
-		return 0, nil
-	}
-	if err := f.d.runStage(t.Context(), "TestOwner/testrepo", routes[authorColumn], card{ID: "t1"}, authorColumn); err == nil || !strings.Contains(err.Error(), "exited 7") {
-		t.Fatalf("launch error=%v", err)
-	}
-}
-
-func TestWorkChangedDuringWakeDoesNotLaunch(t *testing.T) {
+func TestWorkChangedDuringJobPreparationDoesNotLaunch(t *testing.T) {
 	for _, change := range []string{"moved", "started", "backend changed"} {
 		t.Run(change, func(t *testing.T) {
 			f := newFixture(t)
 			f.kaneo.labels["t1"] = []string{"repo:testrepo"}
-			f.d.wake = func(context.Context) error {
+			f.d.workerImage = func(context.Context) (string, error) {
 				f.kaneo.mu.Lock()
 				defer f.kaneo.mu.Unlock()
 				switch change {
 				case "moved":
 					f.kaneo.tasks["t1"]["status"] = "backlog"
 				case "backend changed":
-					f.kaneo.labels["t1"] = append(f.kaneo.labels["t1"], "backend:job")
+					f.kaneo.labels["t1"] = append(f.kaneo.labels["t1"], "backend:session")
 				case "started":
 					f.kaneo.activity["t1"] = []map[string]string{{"type": "comment", "content": "Work started: stage-author", "createdAt": ago(time.Minute)}}
 				}
-				return nil
+				return testImage, nil
 			}
 			f.signed("/", move("t1", "to-do"))
 			f.wantNoLaunch()

@@ -1,7 +1,7 @@
 package main
 
 // Fakes for everything the dispatcher talks to: Kaneo, GitHub and the
-// session pods. No cluster, no network, no node.
+// Kubernetes API.
 
 import (
 	"bytes"
@@ -20,7 +20,9 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 const testSecret = "testsecret"
@@ -29,91 +31,6 @@ func sign(body string) string {
 	mac := hmac.New(sha256.New, []byte(testSecret))
 	_, _ = mac.Write([]byte(body))
 	return hex.EncodeToString(mac.Sum(nil))
-}
-
-// execCall is one command the dispatcher asked a pod to run.
-type execCall struct {
-	pod  string
-	argv []string
-}
-
-// script is what `sh -c` was given.
-func (c execCall) script() string {
-	if len(c.argv) > 2 {
-		return c.argv[2]
-	}
-	return ""
-}
-
-// recorder stands in for the session pods and their StatefulSet. The
-// busy probe answers idle unless busy is set; every other exec exits 0;
-// a wake succeeds unless wakeErr is set.
-type recorder struct {
-	mu      sync.Mutex
-	calls   []execCall
-	order   []string // "wake" and "exec", in the order they happened
-	busy    bool
-	fail    error // returned from every exec when set: the API is unreachable
-	wakeErr error // returned from every wake when set
-}
-
-func (r *recorder) exec(_ context.Context, pod string, argv []string) (int, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	c := execCall{pod, argv}
-	r.calls = append(r.calls, c)
-	r.order = append(r.order, "exec")
-	if r.fail != nil {
-		return 0, r.fail
-	}
-	if r.busy && c.script() == busyProbe {
-		return 1, nil
-	}
-	return 0, nil
-}
-
-func (r *recorder) wake(context.Context) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.order = append(r.order, "wake")
-	return r.wakeErr
-}
-
-// all is every exec call so far.
-func (r *recorder) all() []execCall {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]execCall(nil), r.calls...)
-}
-
-// actions is everything asked of the cluster, wakes and execs, in order.
-func (r *recorder) actions() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]string(nil), r.order...)
-}
-
-// wakes is how many times the set was woken.
-func (r *recorder) wakes() int {
-	n := 0
-	for _, a := range r.actions() {
-		if a == "wake" {
-			n++
-		}
-	}
-	return n
-}
-
-// launches are the exec calls that started a stage, as opposed to the
-// busy probes before them.
-func (r *recorder) launches() []execCall {
-	var out []execCall
-	for _, c := range r.all() {
-		if c.script() == launchLine {
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 // stubKaneo answers the three API calls the dispatcher makes. Empty
@@ -365,7 +282,7 @@ func (l *lockedBuffer) String() string {
 	return l.b.String()
 }
 
-// testImage is what the fake task StatefulSet pins: a digest, as the
+// testImage is what the fake image cache pins: a digest, as the
 // updater writes it, so a Job launch is not refused for a mutable tag.
 const testImage = "ghcr.io/test/claude-task:latest@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -378,7 +295,6 @@ type fixture struct {
 	d       *projectDispatcher
 	kaneo   *stubKaneo
 	github  *stubGitHub
-	pods    *recorder
 	cluster *fake.Clientset // worker Jobs; reactors fake what the controller would do
 	log     *lockedBuffer
 }
@@ -392,7 +308,6 @@ func newFixture(t *testing.T) *fixture {
 		t:       t,
 		kaneo:   &stubKaneo{tasks: map[string]map[string]any{}, labels: map[string][]string{}, activity: map[string][]map[string]string{}},
 		github:  &stubGitHub{prs: map[string][]map[string]any{}},
-		pods:    &recorder{},
 		cluster: fake.NewSimpleClientset(),
 		log:     &lockedBuffer{},
 	}
@@ -410,7 +325,6 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	shared := &dispatcher{
-		defaultBackend: sessionBackend,
 		reviewProfiles: profiles,
 		stateMaps:      workflowStore(t),
 		jobs:           f.cluster.BatchV1().Jobs(testNamespace),
@@ -425,8 +339,6 @@ func newFixture(t *testing.T) *fixture {
 		ghToken:        "ghtoken",
 		stale:          4 * time.Hour,
 		unclaimed:      15 * time.Minute,
-		exec:           f.pods.exec,
-		wake:           f.pods.wake,
 		client:         &http.Client{Timeout: 5 * time.Second},
 	}
 	f.d = &projectDispatcher{dispatcher: shared, project: "proj", flow: dispatchFlow{name: "default", version: currentFlowVersion}, review: profiles[generalReviewProfile]}
@@ -477,20 +389,25 @@ func (f *fixture) wantLog(substr string) {
 	}
 }
 
-func (f *fixture) wantNoLaunch() {
-	f.t.Helper()
-	if l := f.pods.launches(); len(l) != 0 {
-		f.t.Errorf("a stage was launched: %v", l)
+// launchedTasks follows create requests in order, including Jobs already
+// removed by the time a queue test checks for a duplicate launch.
+func (f *fixture) launchedTasks() []string {
+	var tasks []string
+	for _, a := range f.cluster.Actions() {
+		if a.Matches("create", "jobs") {
+			job := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+			if job.Labels["app"] == "kaneo-worker" {
+				tasks = append(tasks, job.Labels["kaneo/task"])
+			}
+		}
 	}
+	return tasks
 }
 
-// wantUntouched is wantNoLaunch and no wake either: nothing about the
-// cluster was changed.
-func (f *fixture) wantUntouched() {
+func (f *fixture) wantNoLaunch() {
 	f.t.Helper()
-	f.wantNoLaunch()
-	if n := f.pods.wakes(); n != 0 {
-		f.t.Errorf("the session pods were woken %d times", n)
+	if tasks := f.launchedTasks(); len(tasks) != 0 {
+		f.t.Errorf("unexpected Job launches for %v", tasks)
 	}
 }
 

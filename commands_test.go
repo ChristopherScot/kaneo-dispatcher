@@ -27,7 +27,7 @@ func commandFor(t *testing.T, f *fixture, column string) *workerCommand {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command, err := f.d.issueCommand(t.Context(), "t1", "TestOwner/testrepo", column, st, work, sessionBackend)
+	command, err := f.d.issueCommand(t.Context(), "t1", "TestOwner/testrepo", column, st, work)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestStaleWorkerJobReservesCommandUntilItsJobIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	issue := func() error {
-		_, err := f.d.issueCommand(t.Context(), "t1", old.Repo, "to-do", routes[authorColumn], work, sessionBackend)
+		_, err := f.d.issueCommand(t.Context(), "t1", old.Repo, "to-do", routes[authorColumn], work)
 		return err
 	}
 	if err := issue(); !errors.Is(err, errWorkStarted) {
@@ -180,7 +180,7 @@ func TestCommandIssuanceHasOneWinner(t *testing.T) {
 	results := make(chan error, 8)
 	for range cap(results) {
 		wg.Go(func() {
-			_, err := f.d.issueCommand(context.Background(), "t1", "TestOwner/testrepo", "to-do", routes[authorColumn], work, sessionBackend)
+			_, err := f.d.issueCommand(context.Background(), "t1", "TestOwner/testrepo", "to-do", routes[authorColumn], work)
 			results <- err
 		})
 	}
@@ -580,7 +580,7 @@ func TestLostMergeAcknowledgmentReleasesNextMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(f.d.stageAvailable(t.Context(), cm, "next", "merge", sessionBackend), errPodBusy) || f.kaneo.tasks["t1"]["status"] != "done" {
+	if !errors.Is(f.d.stageAvailable(t.Context(), cm, "next", "merge"), errStageBusy) || f.kaneo.tasks["t1"]["status"] != "done" {
 		t.Fatal("failed report did not reproduce the occupied slot on Done")
 	}
 	// Replace the dispatcher, preserving only its external stores and APIs.
@@ -593,13 +593,13 @@ func TestLostMergeAcknowledgmentReleasesNextMerge(t *testing.T) {
 	head := pr["head"].(map[string]any)
 	head["sha"] = "different"
 	f.reconcile(false)
-	if len(fresh.pods.launches()) != 0 {
+	if len(fresh.launchedTasks()) != 0 {
 		t.Fatal("a mismatched head released the merge stage")
 	}
 	head["sha"] = "abc"
 	s := f.reconcile(false)
 	next, err := f.d.lastCommand(ctx, "next")
-	if err != nil || next == nil || next.Stage != "merge" || len(s.redispatched) != 1 || len(fresh.pods.launches()) != 1 || f.kaneo.puts != originalPuts {
+	if err != nil || next == nil || next.Stage != "merge" || len(s.redispatched) != 1 || len(fresh.launchedTasks()) != 1 || f.kaneo.puts != originalPuts {
 		t.Fatalf("next merge after restart: %+v, next=%+v, puts=%d, err=%v", s, next, f.kaneo.puts, err)
 	}
 	if got := reportTo(t, f, command, "merge-succeeded"); got != 200 || f.kaneo.puts != originalPuts {

@@ -10,9 +10,7 @@ runtime: go-service
 # routes in server.go; there is no generated client API.
 spec: false
 
-# Beside the session pods it execs into. The Role in rbac.yaml is
-# namespaced, so the dispatcher can reach claude-session-* and nothing
-# in any other namespace.
+# Worker Jobs and the runtime ConfigMaps share this namespace.
 namespace: claude-pods
 
 # 8080 rather than the template's 3000: Kaneo's webhook integration and
@@ -26,6 +24,7 @@ image:
 
 env:
     DISPATCH_NS: claude-pods
+    # Older binaries must continue to select Jobs throughout the rollout.
     KANEO_DEFAULT_BACKEND: job
     NIGHTLY_OWNER: ChristopherScot
     RECONCILE_STALE: 4h
@@ -59,10 +58,6 @@ secrets:
         - KANEO_WEBHOOK_SECRET: webhook-secret
         - KANEO_API_KEY: api-key
         - GITHUB_TOKEN: claude-pods/git/token
-        # Keep these during rollout: older dispatcher images fail open without them.
-        - REPOS_POD0: claude-pods/repos/pod0
-        - REPOS_POD1: claude-pods/repos/pod1
-        - REPOS_POD2: claude-pods/repos/pod2
 
 # Kaneo does not use this: it posts to the Service. This exists for
 # reaching /healthz by hand from the LAN. No Authelia, deliberately - the
@@ -72,9 +67,7 @@ ingress:
     hosts:
         - dispatch.home.chrisscotmartin.com
 
-# What the tool does not generate: the Role that lets this pod wake the
-# session StatefulSet and exec into its pods, or run a command as a worker
-# Job, bound to the ServiceAccount the secrets block creates.
+# The hand-written Role binds to the generated ServiceAccount.
 manifests:
     - rbac.yaml
 

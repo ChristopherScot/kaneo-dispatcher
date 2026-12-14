@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"path"
 	"slices"
 	"strings"
 	"time"
@@ -46,7 +45,7 @@ type cardResult struct {
 const strandedColumn = "in-progress"
 
 // sweeps maps active columns to the stage responsible for resuming them.
-func sweeps(column string) (stage, bool) {
+func sweeps(column string) (string, bool) {
 	if column == strandedColumn {
 		return routes[authorColumn], true
 	}
@@ -56,7 +55,7 @@ func sweeps(column string) (stage, bool) {
 
 // reconcile scans configured projects under one lock, then schedules globally.
 // Project-local eligibility failures do not block another project's candidates;
-// the shared command store and physical pod locks still arbitrate every launch.
+// the shared command store and named Jobs still arbitrate every launch.
 func (d *dispatcher) reconcile(ctx context.Context, dryRun bool) (sweep, error) {
 	if !d.sweepMu.TryLock() {
 		return sweep{}, errSweepRunning
@@ -74,15 +73,15 @@ func (d *dispatcher) reconcile(ctx context.Context, dryRun bool) (sweep, error) 
 		}
 	}
 	slices.SortFunc(queue, compareQueuedCards)
-	attemptedStages := map[int]bool{}
+	attemptedStages := map[string]bool{}
 	for _, next := range queue {
-		if attemptedStages[next.stage.ordinal] {
+		if attemptedStages[next.stage] {
 			continue
 		}
 		detail := next.scope.project + ": " + next.detail
 		name := next.scope.project + ": " + next.card.name()
 		if dryRun {
-			attemptedStages[next.stage.ordinal] = true
+			attemptedStages[next.stage] = true
 			out.redispatched = append(out.redispatched, detail+" [dry-run]")
 			continue
 		}
@@ -93,9 +92,9 @@ func (d *dispatcher) reconcile(ctx context.Context, dryRun bool) (sweep, error) 
 			continue
 		}
 		// A launch, occupied worker or uncertain shared operation consumes this slot.
-		attemptedStages[next.stage.ordinal] = true
+		attemptedStages[next.stage] = true
 		if err != nil {
-			if errors.Is(err, errPodBusy) || errors.Is(err, errWorkStarted) {
+			if errors.Is(err, errStageBusy) || errors.Is(err, errWorkStarted) {
 				out.skipped = append(out.skipped, name+": "+err.Error())
 			} else {
 				out.errors = append(out.errors, name+": "+err.Error())
@@ -157,7 +156,7 @@ func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep
 		return err
 	}
 	var candidates []queuedCard
-	blockedStages := map[int]bool{}
+	blockedStages := map[string]bool{}
 	for _, col := range b.Data.Columns {
 		if _, ok := d.flow.sweep(col.Slug); !ok && col.Slug != "needs-human-review" {
 			continue
@@ -172,7 +171,7 @@ func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep
 				} else {
 					out.errors = append(out.errors, detail)
 					if st, ok := d.flow.sweep(col.Slug); ok {
-						blockedStages[st.ordinal] = true
+						blockedStages[st] = true
 					}
 				}
 				continue
@@ -189,7 +188,7 @@ func (d *projectDispatcher) collect(ctx context.Context, dryRun bool, out *sweep
 		}
 	}
 	for _, next := range candidates {
-		if !blockedStages[next.stage.ordinal] {
+		if !blockedStages[next.stage] {
 			*queue = append(*queue, next)
 		}
 	}
@@ -332,7 +331,7 @@ type workState struct {
 // cardHistory is the card's latest column visit and every column it was
 // moved into, without any stage's start.
 func (d *dispatcher) cardHistory(ctx context.Context, id string) (workState, error) {
-	return d.taskWork(ctx, id, stage{})
+	return d.taskWork(ctx, id, "")
 }
 
 // clock is when the card entered its current column, the FIFO key every
@@ -375,7 +374,7 @@ func (d *dispatcher) taskActivity(ctx context.Context, id string) ([]activityEnt
 
 // taskWork reads a card's latest column visit and, for a stage, the latest
 // start of that stage within the visit. cardHistory is the stage-free read.
-func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workState, error) {
+func (d *dispatcher) taskWork(ctx context.Context, id string, st string) (workState, error) {
 	acts, err := d.taskActivity(ctx, id)
 	if err != nil {
 		return workState{}, err
@@ -385,12 +384,12 @@ func (d *dispatcher) taskWork(ctx context.Context, id string, st stage) (workSta
 
 // workFromActivity folds a card's feed into its latest column visit and the
 // latest start of st within that visit.
-func workFromActivity(id string, acts []activityEntry, st stage) (workState, error) {
+func workFromActivity(id string, acts []activityEntry, st string) (workState, error) {
 	var work workState
-	marker := workStartedPrefix + path.Base(st.script)
+	marker := workStartedPrefix + "stage-" + st
 	for _, a := range acts {
 		moved := a.Type == "status_changed"
-		started := st.script != "" && a.Type == "comment" && a.Content == marker
+		started := st != "" && a.Type == "comment" && a.Content == marker
 		if !moved && !started {
 			continue
 		}
