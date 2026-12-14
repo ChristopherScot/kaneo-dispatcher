@@ -839,6 +839,11 @@ account's public keys. It refreshes the first 100 keys at most once per
 minute. The operator keeps the private key locally. This route works with the
 existing worker image and the normal author, test and specialist review stages.
 
+A manual move to Needs Human Review can precede worker shutdown. Submitting
+a revision while that Job is active or terminating returns HTTP 409 and
+preserves the original command. Retry the signed request once the Job has
+disappeared if the visit, criteria and PR head are unchanged.
+
 Prepare a decision for the task's internal Kaneo ID. This captures its current
 human-review visit, command, ticket criteria, PR and head. Inspect the ticket,
 original panel finding and PR before editing the decision.

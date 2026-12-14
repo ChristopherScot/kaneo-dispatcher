@@ -18,7 +18,7 @@ import (
 // Exercise the operator endpoint, real command transitions and the existing
 // sequential parent with the token-mount correction from homelab PR 218.
 func TestOperatorRevisionOfSequentialChild(t *testing.T) {
-	for _, scenario := range []string{"merge", "fix only", "new risk", "out of scope", "check superseded", "different visit"} {
+	for _, scenario := range []string{"merge", "fix only after manual hold", "new risk", "out of scope", "check superseded", "different visit"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := workflowFixture(t)
 			ctx := t.Context()
@@ -60,14 +60,26 @@ func TestOperatorRevisionOfSequentialChild(t *testing.T) {
 					t.Fatal(event, err)
 				}
 			}
+			manualHold := scenario == "fix only after manual hold"
 			origin := mustIssue("to-do")
 			mustReport(origin, "author-started")
-			mustReport(origin, "author-blocked")
+			if manualHold {
+				// Moving the ticket fences reports but cannot stop the worker.
+				f.kaneo.tasks["a"]["status"] = "needs-human-review"
+				f.moved("a", 0)
+				job := testLaunch(t, "a").render(origin)
+				job.Namespace = testNamespace
+				if err := f.cluster.Tracker().Add(job); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				mustReport(origin, "author-blocked")
+			}
 			hold, err := f.d.cardHistory(ctx, "a")
 			if err != nil {
 				t.Fatal(err)
 			}
-			req := changeRequest{Criteria: criteriaHash(promptTask{}), Project: "proj", Task: "a", Command: origin.ID, Repo: repo, PR: 1, Head: old, Hold: hold.enteredAt, Change: "Mount the in-cluster token only in the worker.", Paths: []string{"worker/job.yaml"}, Workflows: []string{"verify.yml"}, Merge: scenario != "fix only"}
+			req := changeRequest{Criteria: criteriaHash(promptTask{}), Project: "proj", Task: "a", Command: origin.ID, Repo: repo, PR: 1, Head: old, Hold: hold.enteredAt, Change: "Mount the in-cluster token only in the worker.", Paths: []string{"worker/job.yaml"}, Workflows: []string{"verify.yml"}, Merge: !manualHold}
 			signer := func() ssh.Signer {
 				_, priv, err := ed25519.GenerateKey(rand.Reader)
 				if err != nil {
@@ -140,6 +152,16 @@ func TestOperatorRevisionOfSequentialChild(t *testing.T) {
 			}
 			req.Hold = hold.enteredAt
 			body := signed(operator)
+			if manualHold {
+				if w := f.post("/operator-change", body); w.Code != http.StatusConflict {
+					t.Fatalf("revision while author Job active: %d %s", w.Code, w.Body.String())
+				}
+				current, err := f.d.lastCommand(ctx, "a")
+				if err != nil || current == nil || current.Phase != "running" || current.Change != nil || f.status("a") != "needs-human-review" {
+					t.Fatal("live author displaced")
+				}
+				f.finishJobDelete(jobName(origin))
+			}
 			deliver := func() {
 				t.Helper()
 				if w := f.post("/operator-change", body); w.Code != 202 {
