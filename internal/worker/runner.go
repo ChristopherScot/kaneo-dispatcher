@@ -18,25 +18,18 @@ import (
 	"github.com/ChristopherScot/kaneo-dispatcher/internal/protocol"
 )
 
-const DefaultLock = "/tmp/nightly.lock"
-
 type Config struct {
 	Stage, Task, Repo, Command                                                 string
-	Workspace, StateDir, Lock, LaunchAck, DispatcherURL                        string
+	Workspace, StateDir, Lock, DispatcherURL                                   string
 	APIKeyFile, GitTokenFile, ClaudeTokenDir, Settings, Model, Fallback, Owner string
-	// Backend names the execution backend in every log line: "session" for
-	// the long-lived session pods, "job" for an ephemeral Job. It comes from
-	// KANEO_WORKER_BACKEND, which the dispatcher's launch.sh sets for session
-	// pods and a Job launcher must set itself. There is no default, so a
-	// launcher that forgets logs an empty value rather than a plausible wrong
-	// one.
+	// KANEO_WORKER_BACKEND identifies the launcher in retained logs.
 	Backend string
 }
 
 func Environment(stage, task, repo, command string) Config {
 	return Config{Stage: stage, Task: task, Repo: repo, Command: command,
 		Workspace: "/workspace", StateDir: env("NIGHTLY_STATE_DIR", "/workspace/.nightly"),
-		Lock: env("NIGHTLY_LOCK", DefaultLock), LaunchAck: os.Getenv("NIGHTLY_LAUNCH_ACK"),
+		Lock:          env("NIGHTLY_LOCK", "/tmp/nightly.lock"),
 		DispatcherURL: env("KANEO_DISPATCH_URL", "http://kaneo-dispatcher.claude-pods.svc.cluster.local:8080"),
 		APIKeyFile:    "/run/secrets/kaneo/api-key", GitTokenFile: "/run/secrets/git/token",
 		ClaudeTokenDir: env("CLAUDE_TOKEN_DIR", "/run/secrets/claude"),
@@ -78,7 +71,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	lock, err := acquireLock(cfg.Lock, cfg.LaunchAck)
+	lock, err := acquireLock(cfg.Lock)
 	if err != nil {
 		return err
 	}
@@ -91,13 +84,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer file.Close()
-	writers := []io.Writer{os.Stdout, file}
-	if container := containerStdout(os.Stdout, "/proc/1/fd/1"); container != nil {
-		defer container.Close()
-		writers = append(writers, container)
-	}
 	r := runner{cfg: cfg, lock: lock, http: &http.Client{Timeout: 95 * time.Second}, key: key, ghToken: gh,
-		dir: filepath.Join(cfg.Workspace, filepath.Base(cfg.Repo)), archive: filepath.Join(cfg.StateDir, "commands", cfg.Command), log: newLogger(io.MultiWriter(writers...), cfg)}
+		dir: filepath.Join(cfg.Workspace, filepath.Base(cfg.Repo)), archive: filepath.Join(cfg.StateDir, "commands", cfg.Command), log: newLogger(io.MultiWriter(os.Stdout, file), cfg)}
 	r.maintenance("warn")
 	defer func() {
 		// Shutdown time belongs to publishing work, not cache maintenance.
@@ -121,24 +109,6 @@ func newLogger(w io.Writer, cfg Config) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, nil)).With("task", cfg.Task, "stage", cfg.Stage, "command", cfg.Command, "backend", cfg.Backend, "host", host)
 }
 
-// containerStdout opens the container's stdout, at path, when it is a
-// different file from the worker's own. A session-pod worker is launched
-// detached with stdout on /dev/null, so its lines reach kubectl logs only
-// through PID 1's stdout. A foreground Job worker already writes there, and
-// forwarding would print every line twice.
-func containerStdout(own *os.File, path string) *os.File {
-	container, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		return nil
-	}
-	ours, oursErr := own.Stat()
-	theirs, theirsErr := container.Stat()
-	if oursErr == nil && theirsErr == nil && os.SameFile(ours, theirs) {
-		_ = container.Close()
-		return nil
-	}
-	return container
-}
 func secret(path string) (string, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {

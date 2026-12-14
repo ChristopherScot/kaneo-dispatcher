@@ -1,16 +1,13 @@
 # kaneo-dispatcher
 
-Schedules cards from configured Kaneo projects into a shared Claude worker pool.
+Schedules cards from configured Kaneo projects as ephemeral Kubernetes Jobs.
 Owned by me-myself-and-i.
 
 Kaneo posts a `task.status_changed` webhook here whenever a card changes
 column. Three columns start work - see `routes` in `dispatch.go`, which
 is the one place that table lives - and every other column is logged as
-a `noop`, which is the audit trail of every card movement. That table is
-the safety property: a pod moving a card to `in-progress` cannot
-re-trigger the author, because `in-progress` triggers nothing. Keep it in
-step with the column graph written down in
-`claude-pods/lib/pod-common.sh`.
+a `noop`, which is the audit trail of every card movement. A move to `in-progress` cannot trigger the author again.
+The dispatcher owns board transitions in `ticket_fsm.go` and `workflow_fsm.go`.
 
 ## What a delivery goes through
 
@@ -24,30 +21,15 @@ step with the column graph written down in
    payload carries no labels - resolved to `owner/name`, and checked
    against `NIGHTLY_OWNER` (`ChristopherScot` in production). Every stage accepts
    any repository under that exact GitHub owner, including new repositories.
-   The same labels select the card's execution backend: a session pod unless
-   the card selects Jobs by label or deployment default (see Execution backends below).
-4. On the session backend, the `claude-session` StatefulSet is woken: scaled
-   to one past the highest ordinal `routes` names and waited on until every
-   pod is ready, bounded at ten minutes. The `session-sleep` CronJob in
-   `claude-pods/` is the matching sleep. A wake that fails is logged for
-   the card and nothing is exec'd; the sweep below is the retry. The Job
-   backend wakes nothing unless the card's previous, unfinished attempt ran
-   on a session pod, whose lock must be probed before anything replaces it.
-5. The card is re-read after waking. If its project or column changed, the
-   launch is skipped. Whenever step 4 woke the set, the pod's lock file is
-   probed with `flock -n`, the same file the scripts lock. A pod that is
-   already running a stage is left alone and the card stays where it is:
-   moving it again later is the retry.
-6. The command is recorded, with the backend it was issued on, and launched
-   there. On the session backend the stage is launched detached through the
-   Kubernetes exec API. The dispatcher waits up to 20 seconds for the worker
-   to acknowledge acquiring its lock before reporting a successful launch. A
-   competing worker is skipped; an absent executable or missing
-   acknowledgment is an error. The accepted stage outlives the dispatcher
-   and receives the task id, repo and durable command ID. Workers without
-   the command protocol are refused before execution. On the Job backend
-   the dispatcher creates the command's Job; its worker fetches the same
-   frozen prompt by command ID and reports the same way.
+   Leave the backend label unset or use `backend:job`. A request for any
+   other backend holds the ticket.
+4. Read the pinned worker image from `Deployment/claude-task-image-cache`
+   and prepare the Job. Recheck the project's column, visit, priority,
+   repository, workflow gates and worker start signal before launch.
+5. Reserve the stage and save the frozen command in `kaneo-commands`
+   before creating a Job. The Job runs independently of the dispatcher.
+   Its arguments are stage, raw task ID, repository and command ID. The
+   human-readable ticket number is for logs only.
 
 `POST /reconcile`, behind the same signature, checks active and human-review
 cards for a merged PR and moves them to Done. It uses the newest matching
@@ -67,13 +49,10 @@ Commands persist in the runtime `kaneo-commands` ConfigMap. A started report
 moves the ticket through the lifecycle FSM and records the start timestamp only
 after the command's stage, repository, dependencies and column visit are checked.
 
-- An issued command without a start signal can be replaced after
-  `RECONCILE_UNCLAIMED` (15m).
-- A definite busy acknowledgment sends `launch-rejected` through the command
-  FSM (`issued → finished`) and releases the reservation. Missing acknowledgments
-  retain it, including if the card is moved meanwhile, until the retry timeout.
-- After `RECONCILE_STALE` (4h), the dispatcher can recover a stranded command
-  once the pod lock is free. A worker holding the lock can keep running.
+- An issued command without a start signal becomes eligible for retry after
+  `RECONCILE_UNCLAIMED` (15 minutes). A started attempt uses
+  `RECONCILE_STALE` (4 hours). These are retry delays. A live Job still
+  owns its stage even when the retry delay has elapsed.
 - Authoring, testing, specialist reviews and final verification run until they
   finish or the worker is cancelled. A confirmed pending post-merge CI run can
   also finish in its own time.
@@ -82,97 +61,69 @@ after the command's stage, repository, dependencies and column visit are checked
 - Transitional claims and uncertain GitHub merges require explicit recovery;
   time passing never proves a merge successful.
 
-Historical work-start comments are still recognized during rollout. New workers
-report starts to the dispatcher rather than posting their own receipt comments.
+The dispatcher still recognizes historical work-start comments. New workers
+send start reports directly to the dispatcher.
 
-## Execution backends
+## Worker Jobs
 
-Every command runs on one of two backends, chosen when it is issued and
-recorded on it as `backend`:
+Each attempt runs in one Job named `kaneo-<stage>-<lowercase-command-id>`.
+Both webhook and reconciliation share this path. A repeated create after a
+lost response uses the same name. The Job runs the task image by digest,
+clones one authorized repository, and fetches private references from Garage
+with a read-only key. The home and workspace are disposable. Code, pull
+requests and checkpoints live on GitHub. Loki retains diagnostic logs.
 
-- `session` (the default): the stage is exec'd into its role-pinned
-  `claude-session` pod, as above.
-- `job`: the command runs as one Kubernetes Job on the `claude-task` image,
-  on a pod that owns nothing durable. `worker-job.yaml` is the Job, a
-  byte-for-byte copy of `claude-pods/worker/job.yaml` in the homelab
-  repository, which `tests/worker-job.sh` and `verify-job.sh` there hold to
-  its shape; `TestWorkerJobTemplateMatchesHomelab` holds the copy equal when
-  `HOMELAB_CHECKOUT` is set, as CI does, and `TestRenderMatchesRunJobScript`
-  holds the dispatcher's filled-in Job equal to `run-job.sh --render`'s. The
-  dispatcher fills in the one attempt the way `run-job.sh` there does: the name
-  `kaneo-<stage>-<command id, lowercased>`, the `kaneo/stage`, `kaneo/task`
-  and `kaneo/command` labels on Job and pod, the `kaneo/repo` annotation,
-  the worker's argv and the image. The image is read from the `claude-task`
-  StatefulSet, where argocd-image-updater pins it by digest; a bare tag is
-  refused, so an attempt records the exact image it ran and a build landing
-  on `:latest` changes only later attempts. Changing the spec is a change to
-  both repositories and a dispatcher rollout.
+Before replacing an unreported attempt, the dispatcher looks up its Job.
+Pending, running and terminating Jobs hold the reservation. For a terminal
+Job it requests foreground deletion and waits for a later lookup to confirm
+the Job is gone. A failed lookup holds the launch. A stuck pull may need
+operator intervention. Normal completed Jobs expire after 24 hours.
 
-The deployment selects the backend for unlabelled tickets with
-`KANEO_DEFAULT_BACKEND` (`session` when unset, or `job`). In session
-mode, `backend:job` opts a ticket into Jobs. In Job mode, an explicit
-`backend:session` holds the ticket so a normal dispatch cannot restart
-a retired worker. Conflicting or unknown labels hold the ticket in both modes.
+### Pause, recovery and rollback
 
 An external operator can pause admission by adding the annotation
-`kaneo.home/dispatch-paused` to `kaneo-commands` in the dispatcher
-namespace. Any value closes admission. The annotation shares the command
-reservation's Kubernetes resource version, so a concurrent issue either
-commits before the pause and must be drained, or observes the pause.
-Webhooks and reconciliation still accept existing worker reports and
-recover uncertain operations. Removing the annotation resumes admission.
-Wait for every old dispatcher pod to exit before reopening admission after
-a backend change. See the CLA-27 cutover procedure in the homelab repository.
+`kaneo.home/dispatch-paused` to the runtime `kaneo-commands` ConfigMap.
+New reservations check that same object's resource version. A reservation
+that wins the race can still launch and must drain. Reports and recovery for
+existing commands remain available throughout the pause.
 
-Switching the label affects the next attempt only. Nothing replaces an
-attempt that may still be writing to the task branch, on either backend:
+New commands always record `backend: job`. Historical `session` receipts
+and records without a backend remain readable. The dispatcher cannot check
+old session processes. An unfinished legacy attempt needs operator inspection
+before replacement. Unknown backends fail closed.
 
-- A previous session attempt is settled the way the session path settles
-  it - the pod's lock is probed, after waking the set - even when the card
-  now selects a Job.
-- A previous Job attempt is settled by its Job. One that is still running
-  is left to finish or to be deleted by hand
-  (`kubectl delete job <name> -n claude-pods --cascade=foreground`), whatever its age; the
-  Job's existence is the lock. One that reached a terminal condition is
-  deleted by the dispatcher with foreground propagation and waited out
-  until it is gone, because the condition precedes the pod's exit
-  (`settleJob` in `job.go` has the reasoning). Its log is in Loki by then.
-  This check runs for every unfinished command, whatever its recorded
-  backend. A Job that cannot start - a permanent image pull failure -
-  never reaches a terminal condition and holds its card until it is
-  inspected and deleted.
+### Restoring the last dual-backend revision
 
-A Job's completion is not the stage's: only the worker's report moves the
-card, as on a session pod. A create whose response was lost has still
-created the Job; the name is the command's, so a retry meets its own Job
-instead of making another, and the issued command keeps its 15-minute
-unclaimed timer either way. Duplicate deliveries and the sweep share one
-command record and one Job. Both backends keep the one stage slot, the
-dependency and manual gates, the frozen prompt and the exact PR/head checks.
-What the Job path drops is the pod: no ordinal names it, no wake covers it,
-and no per-pod repository list vets it. The command's owner-scoped
-repository, its start validation and its merge authorization are the whole
-of its permission.
+Keep `KANEO_DEFAULT_BACKEND=job` during rollout. Earlier binaries default
+to sessions. This binary rejects any other setting and has no pod exec
+or StatefulSet access.
 
-Records gain a `backend` field; a record without one, older or rewritten by
-an older dispatcher, is read as a session attempt. An older dispatcher reads
-them as before, and a worker on either backend reports to the same endpoint,
-so the change deploys under running work. A record naming a backend this
-dispatcher does not know, left by a newer one after a rollback, is refused
-like any invalid record: its reports fail and so does every new launch,
-until the dispatcher is rolled forward or the record is archived. Nothing moves an active attempt: a deployment, a label change
-or a new image reaches only the next command.
-
-To verify a Job-backed launch end to end, use a disposable standalone
-ticket on a scratch repository with `backend:job`, never a child of the
-migration plan. Moved to To Do, it should produce one
-`kaneo-author-<command>` Job and a command record naming it, with the
-worker's start accepted by the dispatcher. Then `kubectl delete pod` on its
-worker should land a `stash:` checkpoint, the command should settle (Job
-gone) before a replacement is issued, and the replacement's worker should
-resume that SHA. Record the command and attempt IDs and the SHA on the
-card. Verify alongside that a card without the label still lands in a
-session pod.
+1. From the operator workstation, set the pause annotation. Verify the
+   pause, drain all commands and workers, and resolve any uncertain merge or
+   revert. Save the runtime ConfigMaps and dispatcher pod UIDs privately.
+   Keep admission paused throughout recovery.
+2. If the StatefulSets have already been retired, first restore their GitOps
+   manifests, worker-capable images and secrets from homelab
+   `c2dff268c0a1d49bafa0cfefa6f8691565ad7dbf`. Stop interactive pods and
+   verify the six retained volumes are detached before restoring the sets.
+   Create both sets at zero replicas. Verify that `claude-task` has the
+   intended worker digest and `claude-session` has the old worker executable.
+   Never delete the retained claims. Remove the explicit replica count on
+   `claude-session` after creation so the legacy controller can scale it.
+3. Restore dispatcher source, config and generated manifests from
+   `b68126d6fdc79c662c56d411cf08d1240484b31e` through GitOps. Restore the
+   Role and ExternalSecret together, including access to the existing
+   `claude-pods/repos` Vault properties. Check SecretStore and ExternalSecret
+   readiness. Start with the Job default. The prior dispatcher image was
+   `ghcr.io/christopherscot/kaneo-dispatcher@sha256:9be429bd6bd42cbf901b08418be6d748774cee3ec37c34b663357ba8c1e40b60`.
+   Image Updater tracks `latest`. Verify the live digest against that image
+   or the successful recovery build and check its logged Git revision.
+4. Confirm Argo CD is Synced and Healthy, all previous dispatcher UIDs are
+   gone, and the dispatcher identity can read the pinned task StatefulSet.
+   If sessions are needed, change the default only with that compatible
+   release and check the new rollout again. Remove the pause and verify a
+   disposable unlabelled card, its Job or session receipt, and the existing
+   command history. Do not overwrite live state with a stale snapshot.
 
 ## Project configuration
 
@@ -206,7 +157,7 @@ five-minute sweep also covers every configured project.
 Every sweep validates each board before processing its cards. Missing boards,
 missing/duplicate required columns and card eligibility errors are reported with
 project IDs; another healthy project can still progress. Shared authentication,
-API cooldown, command-store uncertainty and worker locks remain shared. All
+API cooldown, command-store uncertainty and stage reservations remain shared. All
 projects compete for the same three stage slots using priority then FIFO.
 
 Project-sensitive operations use an immutable scope pointing to the shared
@@ -273,22 +224,10 @@ Each required specialist runs in its own detached Git worktree at the frozen
 PR head. The worker archives its findings separately. A verifier checks every
 completed report from the private clone and issues the final verdict.
 Up to two specialists run concurrently. An incomplete review posts its
-reason to the card and holds the merge. A later merge command reclaims any
-interrupted review checkout under the same lock used for test cleanup.
-Deploy the worker supporting `merge-verdict-v2` before the dispatcher starts
-issuing it. The new worker still accepts previously frozen v1 reviews.
-Existing checkouts must point at the assigned repository;
-other checkouts and local work are preserved. Startup clone lists are optional
-workspace preparation, not dispatch permissions. GitHub token permissions still
-apply, including access to private repositories.
-
-Roll out the updated worker binary before enabling the dispatcher policy: older
-workers expect pre-cloned repositories. The StatefulSets use partition 3, so
-verify the actual binary after an idle sleep/wake or controlled replacement;
-a new image reference alone does not upgrade existing workers. Legacy
-`REPOS_POD<n>` secret mappings remain during rollout because old dispatcher
-images fail open without them; the owner-scoped code ignores those values. No ticket or workflow FSM transitions
-change with this policy.
+reason to the card and holds the merge. Each fresh Job reads its assigned
+repository from GitHub. Repository access still depends on the GitHub token,
+including access to private repositories. A conflicting local checkout is
+preserved for the lifetime of the pod.
 
 ## Priority queues
 
@@ -314,9 +253,8 @@ share the author queue, retaining the 15-minute recovery grace if no worker
 start was recorded. Issued and running commands retain the retry timeouts above.
 Unacknowledged stage reservations survive restarts and are checked on ConfigMap CAS retries,
 so overlapping dispatcher instances cannot issue fresh commands to the same
-slot. Once a worker acknowledges starting, its lock protects the running stage;
-a stopped worker does not hold other cards behind its retry timeout. An uncertain transitional
-command or merge holds its stage for explicit recovery.
+slot. The named Job protects an active stage after the worker starts.
+An uncertain transitional command or merge holds its stage for recovery.
 
 Slow sweeps are coalesced; changes arriving during one are picked up by the
 next webhook or five-minute sweep. A project-local rejection can advance to the
@@ -357,9 +295,7 @@ probe.
    requested, and the dispatcher requests none; recheck this when upgrading
    Kaneo, since a truncated history would make a worked card look fresh. A card with an unresolved move is logged at
    Error and passed over, so it cannot hold every later day.
-5. During a rollback to session mode, the dispatcher wakes the set and checks
-   each stage lock. In Job mode the command and Job checks above suffice.
-6. The work account has more than `AUTOPROMOTE_MIN_REMAINING` (required; set in
+5. The work account has more than `AUTOPROMOTE_MIN_REMAINING` (required and set in
    `config.yaml`) of both its five-hour and seven-day windows left, compared in
    whole basis points.
 
@@ -402,12 +338,7 @@ image pull. The CLI gets two minutes and must return a successful final
 result. Kubernetes removes the Job two minutes after it finishes, even if
 the dispatcher restarts.
 
-Changing the execution default to `session` still uses the quota Job.
-To roll back the quota Job, pause and drain dispatch,
-restore the original session workloads and the dispatcher source and Role
-from `b642b50da6c4a9777193c1a420a572a399aa9169` through GitOps, set
-`KANEO_DEFAULT_BACKEND=session`, and render the manifests. While paused, verify the running
-binary and Role. Once drained, reopen admission. When the board is idle and
+To verify quota access, reopen admission after the rollout. When the board is idle and
 a card qualifies, send a signed `POST /promote?dry` and check the log for
 both utilization fields. A paused dispatcher accepts the request but holds
 before checking quota. The scheduled trigger itself requires a working
@@ -427,7 +358,7 @@ An author, tester or reviewer can report an existing same-project prerequisite f
 
 Authors and testers first look for existing CI, disposable environments and verification scripts and try a real acceptance check. When an independent change in the same repository must merge first, they can propose a prerequisite by writing `__propose__` as the task ID, with a title on the first line of the reason and evidence and acceptance criteria below it. The dispatcher reuses a single open ticket with a matching title (ignoring case and whitespace) in the same project and repository. Otherwise it creates a Backlog ticket with the reporting command's repository label. Multiple matches require an explicit ticket ID. A lost create response is reconciled from a command marker on the created card. If creation cannot be confirmed, the dispatcher holds the source with a reason.
 
-The dispatcher acknowledges the saved report and waits for the worker to release its pod lock. It then records a Kaneo **blocks** relation, comments on the yielding ticket and returns it to To Do. In a sequential workflow it moves only the prerequisite and its unfinished prerequisite siblings ahead of the parked ticket. A standalone prerequisite in the same repository goes to To Do after the source is parked. A prerequisite owned by another parent follows that parent's queue. An ordinary human hold or manual task still needs operator action.
+The dispatcher acknowledges the saved report and waits for the reporting Job to disappear. It then records a Kaneo **blocks** relation, comments on the yielding ticket and returns it to To Do. In a sequential workflow it moves only the prerequisite and its unfinished prerequisite siblings ahead of the parked ticket. A standalone prerequisite in the same repository goes to To Do after the source is parked. A prerequisite owned by another parent follows that parent's queue. An ordinary human hold or manual task still needs operator action.
 
 The parked ticket can resume when the prerequisite is Done and its default-branch merge has been verified. The author continues on the existing branch and PR, incorporates a same-repository prerequisite into the branch, and preserves the rework budget. An impossible dependency, including an orchestration parent or a dependency cycle, sends the reporting ticket to Needs Human Review with the reason. A human moving the source to a different visit can supersede an outstanding handoff.
 
@@ -551,7 +482,7 @@ use the new selection. Installed charter/reference contents are not snapshotted.
 
 ## Go worker
 
-`cmd/kaneo-worker` runs one command in an existing session pod:
+Each Job runs one foreground command through `cmd/kaneo-worker` on the task image.
 
 ```sh
 kaneo-worker <author|test|merge> <task-id> <owner/repository> <command-id>
@@ -559,9 +490,9 @@ kaneo-worker <author|test|merge> <task-id> <owner/repository> <command-id>
 
 `internal/protocol` defines the wire types shared by the dispatcher and worker.
 `internal/worker` owns admission, exact prompt archives, checkout protection,
-Claude execution, result parsing and reports. The three homelab stage scripts
-only exec this binary. Git, GitHub CLI and Claude remain subprocesses; the
-worker is not another service and does not own a second board FSM.
+Claude execution, result parsing and reports. The task entrypoint execs the
+binary as PID 1. Git, GitHub CLI and Claude remain subprocesses. Only the
+dispatcher owns board transitions.
 
 The worker holds the existing pod lock and passes its descriptor to supervised
 tools, so a worker crash cannot mark a surviving tool idle. Normal completion
@@ -571,16 +502,10 @@ A nonzero exit or error result cannot produce a passing test/review verdict.
 
 ### Execution output
 
-The worker logs one JSON line per event while it runs, to its own stdout, to
-`$NIGHTLY_STATE_DIR/<stage>-<command>.log`, and to the container's stdout when
-that is a different file. A session-pod worker is launched detached with its
-stdout on `/dev/null`, so the forward through PID 1 is how its lines reach
-`kubectl logs`; a foreground Job worker already owns the container's stdout
-and is not forwarded twice. Every line carries `task`, `stage`, `command`,
-`backend` (`KANEO_WORKER_BACKEND`: the dispatcher's session-pod launcher,
-`launch.sh`, sets `session`, and its Job template, `worker-job.yaml`, sets
-`job`; a launcher that sets neither leaves the field empty rather than a
-plausible wrong value) and `host`. Failed Claude attempts are
+The worker logs each event once as JSON on stdout and keeps a temporary copy
+at `$NIGHTLY_STATE_DIR/<stage>-<command>.log`. Every line carries `task`,
+`stage`, `command`, `backend` and `host`. The Job template supplies
+`KANEO_WORKER_BACKEND=job`. Failed Claude attempts are
 logged with their attempt identity before any fallback, and the command's
 own failure is logged once more when the last attempt fails. Claude lines add `attempt` (`probe`,
 `work`, `personal` or `login`), `account` and `model`.
@@ -598,11 +523,7 @@ attempt, and the archived `claude-<attempt>.result.json` keeps that final line
 rather than the whole stream. Loki collection of these lines is CLA-24's work;
 the dispatcher never reads them, and recovery does not depend on their presence.
 
-Session pods and ephemeral Jobs run this same binary and command protocol.
-Publishing a new worker build does not change a running Job: its pod spec is
-immutable, so it keeps the image digest and command it was created with.
-Rolling the active session pods to a new build is a separate, deliberate
-step; this change does not require it.
+A running Job keeps its original digest and command when a new build lands.
 Test verdict files live in the command archive, outside the repository.
 Worker Claude invocations set `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`, so a
 tool timeout stops the command instead of moving it into the background.
@@ -612,13 +533,11 @@ Testers must settle their processes before writing a verdict and must fail
 unmet ticket requirements even when a defect predates the PR. Execution and
 verdict errors appear in both the GitHub report and the dispatcher note.
 
-An author or test run cancelled while Claude is running (SIGTERM from the pod's
-preStop hook) still finishes inside a bounded budget: the author commits dirty
-work as a `stash:` checkpoint and pushes it, then reports blocked with the
-interruption reason; the test stage reports blocked once
-its GitHub status and comment are posted. Neither exits silently. The author's
-note names the pushed branch and SHA; moving the card back to To Do resumes
-from GitHub. A failed push is reported as such and the local checkout is kept.
+The Job worker receives SIGTERM directly. During graceful shutdown the author
+commits dirty work as a `stash:` checkpoint, pushes it and reports the branch
+and SHA. Returning the card to To Do resumes from GitHub. A tester posts its
+GitHub status and comment before reporting the interruption. A failed push
+is reported, and any unpushed changes are lost when the pod disappears.
 Before staging or pushing, a conservative path check refuses known credential
 and runtime paths: `.env`/`.env.*` (except example/sample/template), credential
 dotfiles and key files, private tool directories, caches, `node_modules`,
@@ -713,8 +632,8 @@ the merge slot. This recovery only reads the external systems.
 Older move intents without a command ID, mismatched evidence, and other
 uncertain `starting` or `reporting` commands require operator recovery:
 
-1. Pause the card and stop its old worker (or confirm it has exited and released
-   its pod lock). Inspect the card activity and the command's exact PR/head,
+1. Pause admission and confirm the old worker and its tools have exited.
+   Inspect the card activity and the command's exact PR/head,
    merge commit, CI runs, and any revert PR. Save a copy of `kaneo-commands`.
 2. Use `kubectl edit configmap kaneo-commands -n claude-pods`. For work that did
    not merge, remove only that task's command and `move.<task-id>` entries, then
@@ -750,7 +669,7 @@ not reorder a running queue. External prerequisites must also be Done with a
 merged PR, but the dispatcher never starts them. Cycles, shared/nested subtasks,
 missing tasks, changed plans, reopened completed children, and later children
 outside Backlog block progress. Both webhook and reconcile launches enforce
-these gates, including a recheck after waking pods. Removing a relation cannot
+these gates, including a final check before command reservation. Removing a relation cannot
 turn a saved child or parent into unrestricted standalone work.
 
 An active child joins its stage priority queue and retains the 15-minute
@@ -827,20 +746,18 @@ change is deployed.
 ```
 main.go        process lifecycle: logging, timeouts, shutdown
 server.go      routes, metrics middleware, the bounded signed read
-dispatch.go    the column table, label lookup, wake, busy probe, launch
-job.go         the Job backend: label selection, Job rendering, create, settle
+dispatch.go    the column table, label lookup, launch gates and command issuance
+job.go         Job label checks, rendering, creation and cleanup
 worker-job.yaml the worker Job, copied from homelab's claude-pods/worker/job.yaml
 queue.go       priority/FIFO ordering and durable stage admission
-launch.sh      detached launch and worker acceptance handshake
 http.go        authenticated JSON requests and response validation
 reconcile.go   the sweep, and the GitHub questions it asks
 promote.go     the daily backlog promotion and its gates
 usage.go       the work account’s quota check in usage-job.yaml
 workflow.go    dependency gates and durable sequential parent queues
 workflow_fsm.go looplab/fsm transition table, also used by make graph
-kube.go        exec, the StatefulSet wake and the task image read through
-               the API server, with the pod's own identity
-rbac.yaml      the Role that allows those and the worker Jobs; listed in config.yaml
+kube.go        Kubernetes clients and worker image cache lookup
+rbac.yaml      Job, quota, runtime ConfigMap and image cache permissions
 config.yaml    what this service is, for homelabctl
 deploy/        Kubernetes manifests, rendered from config.yaml
 ```
@@ -861,13 +778,13 @@ make test                 # go vet, go test -race. What CI runs.
 make build
 ```
 
-The tests need no cluster, no Kaneo and no GitHub: `testhelp_test.go`
-fakes all three and records what the dispatcher asked a pod to run. Linux
-also executes the launcher against short-lived worker fixtures.
+The tests use fake Kaneo, GitHub and Kubernetes clients. Set
+`HOMELAB_CHECKOUT` to a homelab checkout to verify the complete Job spec
+and the output of the operator's launcher against the dispatcher renderer.
 
 ## Deploy
 
-Follow the first-deployment handoff below before merging. Subsequently, CI builds the image; argocd-image-updater sees the new
+CI builds the image. Argo CD Image Updater tracks its
 digest and the `kaneo-dispatcher` Application syncs it. The Service
 answers on 80 (what the generated Ingress routes to) and on 8080, which
 is the port Kaneo's webhook integration and the reconcile CronJob post
@@ -878,20 +795,17 @@ keyed by resource kind, rather than editing the manifests. `homelabctl register`
 
 ### Command protocol rollout
 
-The companion homelab worker PR and this service must be deployed together, with
-existing stage runs quiesced first. Deploy the dispatcher endpoint and RBAC,
-then roll every session pod to the companion worker image. The new launcher
-requires protocol marker 3 before executing a worker; new workers reject
-missing or unsupported prompt snapshots. There is no direct-Kaneo fallback.
+Before changing an incompatible command protocol, pause new reservations
+and drain existing attempts. Deploy compatible workers and dispatcher
+through GitOps. Confirm Argo CD sync, the running dispatcher revision, the
+image pinned on the task cache, signed dry reconciliation, and the strict
+v1 worker acknowledgment. Preserve `kaneo-commands`, `kaneo-workflows` and
+`kaneo-promotion` across upgrades and rollbacks. Exercise an unlabelled
+disposable card through author, test and merge. Check that a gracefully
+interrupted author pushes a checkpoint and that a fresh Job resumes its SHA.
 
-Verify the worker image on every pod (the StatefulSet partition may retain old
-images), the endpoint's strict v1 acknowledgment, signed dry reconciliation, and
-a disposable task through author/test/merge before enabling real work. Exercise
-a pause, a lost report, and an unclaimed retry. Preserve both runtime ConfigMaps
-across rollbacks; old dispatcher/worker versions do not understand command state.
-These changes have not been deployed or live-tested by this PR.
-
-Scaffold provenance: generated with `homelabctl init kaneo-dispatcher --runtime go-service --no-spec`; untouched output is commit `521e1db`. Placeholder route/client-floor tests were replaced with webhook and reconciliation tests. Set `HOMELAB_CHECKOUT` when running tests to verify the session-sleep contract across repositories.
+The original scaffold was generated with
+`homelabctl init kaneo-dispatcher --runtime go-service --no-spec` at `521e1db`.
 
 ### Worker Job verification
 
@@ -924,6 +838,11 @@ repository owner. The dispatcher verifies the SSH signature against that
 account's public keys. It refreshes the first 100 keys at most once per
 minute. The operator keeps the private key locally. This route works with the
 existing worker image and the normal author, test and specialist review stages.
+
+A manual move to Needs Human Review can precede worker shutdown. Submitting
+a revision while that Job is active or terminating returns HTTP 409 and
+preserves the original command. Retry the signed request once the Job has
+disappeared if the visit, criteria and PR head are unchanged.
 
 Prepare a decision for the task's internal Kaneo ID. This captures its current
 human-review visit, command, ticket criteria, PR and head. Inspect the ticket,

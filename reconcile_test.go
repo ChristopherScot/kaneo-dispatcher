@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -88,7 +89,7 @@ func TestReconcileUsesWorkerStartForRetryDelay(t *testing.T) {
 			if len(s.errors) != 0 {
 				t.Fatalf("sweep errors: %v", s.errors)
 			}
-			if got := len(f.pods.launches()) > 0; got != tc.wantLaunch {
+			if got := len(f.launchedTasks()) > 0; got != tc.wantLaunch {
 				t.Fatalf("launched=%v, want %v; sweep=%+v", got, tc.wantLaunch, s)
 			}
 		})
@@ -118,10 +119,13 @@ func TestStrandedInProgressCardIsHandedBackToTheAuthor(t *testing.T) {
 	if len(s.redispatched) != 1 || s.redispatched[0] != "proj: T-1 (in-progress, 5h)" {
 		t.Errorf("sweep = %+v, want T-1 handed back after 5h in in-progress", s)
 	}
-	l := f.pods.launches()
-	want := []string{"sh", "-c", launchLine, "/usr/local/bin/stage-author", "t1", "TestOwner/testrepo"}
-	if len(l) != 1 || l[0].pod != "claude-session-0" || (len(l[0].argv) != len(want)+1 || !slices.Equal(l[0].argv[:len(want)], want) || l[0].argv[len(want)] == "") {
-		t.Errorf("launches = %v, want the author stage in claude-session-0 with t1 and its repo", l)
+	jobs := f.workerJobs()
+	if len(jobs) != 1 {
+		t.Fatalf("got %d Jobs, want a single author", len(jobs))
+	}
+	want := []string{"author", "t1", "TestOwner/testrepo", jobs[0].Labels["kaneo/command"]}
+	if args := jobs[0].Spec.Template.Spec.Containers[0].Args; !slices.Equal(args, want) {
+		t.Errorf("args = %q, want %q", args, want)
 	}
 }
 
@@ -133,7 +137,7 @@ func TestStaleToDoWithExistingPRResumesAuthor(t *testing.T) {
 	if len(s.redispatched) != 1 || len(s.skipped) != 0 {
 		t.Fatalf("rework was stranded: %+v", s)
 	}
-	if launches := f.pods.launches(); len(launches) != 1 || launches[0].pod != "claude-session-0" {
+	if launches := f.workerJobs(); len(launches) != 1 || launches[0].Labels["kaneo/stage"] != "author" {
 		t.Fatalf("launches=%v", launches)
 	}
 }
@@ -145,9 +149,8 @@ func TestStaleCardWithNoWorkIsRedispatched(t *testing.T) {
 	if len(s.redispatched) != 1 || s.redispatched[0] != "proj: T-1 (to-do, 5h)" {
 		t.Errorf("redispatched = %v, want T-1 after 5h in to-do", s.redispatched)
 	}
-	l := f.pods.launches()
-	if len(l) != 1 || l[0].pod != "claude-session-0" || l[0].argv[4] != "t1" {
-		t.Errorf("launches = %v, want the author stage with the raw id t1", l)
+	if got := f.launchedTasks(); !slices.Equal(got, []string{"t1"}) {
+		t.Errorf("launched %v, want the raw id t1", got)
 	}
 	f.wantLog("stuck card, re-dispatching")
 }
@@ -159,12 +162,7 @@ func TestDryRunReportsWithoutLaunching(t *testing.T) {
 	if len(s.redispatched) != 1 || s.redispatched[0] != "proj: T-1 (to-do, 5h) [dry-run]" {
 		t.Errorf("redispatched = %v, want a dry-run line", s.redispatched)
 	}
-	if calls := f.pods.all(); len(calls) != 0 {
-		t.Errorf("a dry run touched a pod: %v", calls)
-	}
-	// Nor woke the set: a dry run on a sleeping board must leave it
-	// asleep, or the hourly sweep's dry run would be a wake-up call.
-	f.wantUntouched()
+	f.wantNoLaunch()
 }
 
 // Created straight into the column, never moved: creation is the clock.
@@ -216,7 +214,7 @@ func TestStaleInReviewResumesWithExistingPR(t *testing.T) {
 	if len(s.redispatched) != 1 || len(s.errors) != 0 {
 		t.Fatalf("sweep = %+v, want review stage resumed", s)
 	}
-	if l := f.pods.launches(); len(l) != 1 || l[0].pod != "claude-session-2" {
+	if l := f.workerJobs(); len(l) != 1 || l[0].Labels["kaneo/stage"] != "test" {
 		t.Errorf("launches = %v, want test pod", l)
 	}
 }
@@ -247,21 +245,18 @@ func TestMergeableWithAnUnmergedPullRequestIsRedispatched(t *testing.T) {
 	if s := f.reconcile(false); len(s.redispatched) != 1 {
 		t.Errorf("sweep = %+v, want the merge stage re-run", s)
 	}
-	if l := f.pods.launches(); len(l) != 1 || l[0].pod != "claude-session-1" {
+	if l := f.workerJobs(); len(l) != 1 || l[0].Labels["kaneo/stage"] != "merge" {
 		t.Errorf("launches = %v, want the merge pod", l)
 	}
 }
 
-// The Node sweep put a failed wake in errors, because it threw inside
-// the per-card try. "redispatched" over a card that never started is
-// worse than silence: the summary line is what a morning reads.
-func TestFailedWakeDuringASweepIsAnErrorNotARedispatch(t *testing.T) {
+func TestFailedImageReadIsNotCountedAsRedispatch(t *testing.T) {
 	f := newFixture(t)
 	f.stale("to-do")
-	f.pods.wakeErr = errors.New("cannot scale claude-session to 3: forbidden")
+	f.d.workerImage = func(context.Context) (string, error) { return "", errors.New("cache unavailable") }
 	s := f.reconcile(false)
-	if len(s.errors) != 1 || !strings.Contains(s.errors[0], "proj: T-1: wake: cannot scale") {
-		t.Errorf("errors = %v, want the wake failure under T-1", s.errors)
+	if len(s.errors) != 1 || !strings.Contains(s.errors[0], "proj: T-1: worker image: cache unavailable") {
+		t.Errorf("errors = %v, want the image lookup failure under T-1", s.errors)
 	}
 	if len(s.redispatched) != 0 {
 		t.Errorf("redispatched = %v, want nothing: no stage was started", s.redispatched)
@@ -334,20 +329,9 @@ func TestReconcileEndpoint(t *testing.T) {
 		t.Errorf("signed POST = %d, want 202", w.Code)
 	}
 	f.wantLog(`card="proj: T-1 (to-do, 5h)"`)
-	if len(f.pods.launches()) != 1 {
+	if len(f.launchedTasks()) != 1 {
 		t.Error("a real sweep did not launch the stuck card's stage")
 	}
-}
-
-func TestBusySweepIsNotCountedAsDispatched(t *testing.T) {
-	f := newFixture(t)
-	f.stale("to-do")
-	f.pods.busy = true
-	s := f.reconcile(false)
-	if len(s.redispatched) != 0 || len(s.skipped) != 1 {
-		t.Fatalf("%+v", s)
-	}
-	f.wantNoLaunch()
 }
 
 func TestMergedCompletionGuards(t *testing.T) {
@@ -385,7 +369,7 @@ func TestMergedCompletionGuards(t *testing.T) {
 				if len(s.completed) != 1 {
 					t.Fatalf("%+v", s)
 				}
-				f.wantUntouched()
+				f.wantNoLaunch()
 			} else if len(s.completed) != 0 {
 				t.Fatalf("unexpected completion: %+v", s)
 			}
@@ -409,7 +393,7 @@ func TestMergedCompletionGuards(t *testing.T) {
 				if len(s.errors) != 1 {
 					t.Fatalf("%+v", s)
 				}
-				f.wantUntouched()
+				f.wantNoLaunch()
 			}
 		})
 	}

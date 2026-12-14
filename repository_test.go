@@ -19,8 +19,8 @@ func TestNewOwnerRepoWorksInEveryStage(t *testing.T) {
 				f.github.prs["TestOwner:fix/new-task"][0]["head"].(map[string]any)["repo"] = map[string]string{"full_name": "TestOwner/brand-new-project"}
 			}
 			f.signed("/", move("new-task", column))
-			launches := f.pods.launches()
-			if len(launches) != 1 || launches[0].pod != st.pod() || launches[0].argv[5] != "TestOwner/brand-new-project" {
+			launches := f.workerJobs()
+			if len(launches) != 1 || launches[0].Labels["kaneo/stage"] != st || launches[0].Spec.Template.Spec.Containers[0].Args[2] != "TestOwner/brand-new-project" {
 				t.Fatalf("new repo not dispatched: %v; %s", launches, f.log.String())
 			}
 		})
@@ -29,7 +29,7 @@ func TestNewOwnerRepoWorksInEveryStage(t *testing.T) {
 
 func TestOutsideOwnerCannotIssueCommand(t *testing.T) {
 	f := newFixture(t)
-	if _, err := f.d.issueCommand(t.Context(), "task", "Other/repo", authorColumn, routes[authorColumn], workState{}, sessionBackend); err == nil {
+	if _, err := f.d.issueCommand(t.Context(), "task", "Other/repo", authorColumn, routes[authorColumn], workState{}); err == nil {
 		t.Fatal("issued outside-owner command")
 	}
 	if len(f.github.calls()) != 0 || f.kaneo.calls() != 0 {

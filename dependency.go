@@ -12,7 +12,6 @@ import (
 
 	"github.com/ChristopherScot/kaneo-dispatcher/internal/protocol"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 type dependencyCycle struct{ path []string }
@@ -199,27 +198,16 @@ func (r *workflowRead) describeCycle(ctx context.Context, cycle *dependencyCycle
 }
 
 // A successful worker response acknowledges the durable report. Reconciliation
-// finishes it only after the reporting stage's lock has been released.
+// finishes it only after the reporting Job has stopped.
 func (d *projectDispatcher) finishDependency(ctx context.Context, id string, command *workerCommand) error {
 	if err := d.checkCommandScope(id, command); err != nil {
 		return err
 	}
 	st, ok := d.flow.sweep(command.Column)
-	if !ok || st.name() != command.Stage {
+	if !ok || st != command.Stage {
 		return blocked("handoff command stage changed")
 	}
-	// The reporting worker must be gone before its card moves: a session
-	// worker releases its lock, a Job worker's Job is settled. The Job check
-	// runs for every command (settleJob says why).
-	if command.Backend == sessionBackend {
-		busy, err := d.podIsBusy(ctx, st.pod())
-		if err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
-		if busy {
-			return blocked("waiting for the %s worker to release its lock", command.Stage)
-		}
-	}
+	// Do not park the ticket until the reporting worker has stopped.
 	err := d.settleJob(ctx, command)
 	if errors.Is(err, errWorkStarted) {
 		return blocked("waiting for the reporting worker: %v", err)

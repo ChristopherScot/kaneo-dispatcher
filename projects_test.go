@@ -84,8 +84,8 @@ func TestProjectsSharePriorityFIFOAndIgnoreUnlistedBoards(t *testing.T) {
 		} else {
 			f.reconcile(false)
 		}
-		launches := f.pods.launches()
-		if len(launches) != i+1 || launches[i].argv[4] != id {
+		launches := f.launchedTasks()
+		if len(launches) != i+1 || launches[i] != id {
 			t.Fatalf("launches=%v want next %s", launches, id)
 		}
 		cm, err := f.d.commandStore(t.Context())
@@ -105,13 +105,13 @@ func TestProjectsSharePriorityFIFOAndIgnoreUnlistedBoards(t *testing.T) {
 		}
 		// A second sweep cannot bypass the shared reservation with another board.
 		f.reconcile(false)
-		if len(f.pods.launches()) != i+1 {
+		if len(f.launchedTasks()) != i+1 {
 			t.Fatal("project bypassed shared reservation")
 		}
 		f.finishQueued(id)
 	}
 	f.reconcile(false)
-	if len(f.pods.launches()) != len(want) {
+	if len(f.launchedTasks()) != len(want) {
 		t.Fatal("unlisted project launched")
 	}
 }
@@ -140,8 +140,8 @@ func TestProjectErrorsLeaveOtherProjectsEligible(t *testing.T) {
 			if len(result.errors) != 1 || !strings.HasPrefix(result.errors[0], "proj:") {
 				t.Fatalf("errors=%v", result.errors)
 			}
-			launches := f.pods.launches()
-			if len(launches) != 1 || launches[0].argv[4] != "good" {
+			launches := f.launchedTasks()
+			if len(launches) != 1 || launches[0] != "good" {
 				t.Fatalf("healthy project stalled: %v", launches)
 			}
 		})
@@ -198,7 +198,7 @@ func TestConcurrentProjectIssuanceHasOneSharedWinner(t *testing.T) {
 		scope *projectDispatcher
 	}{{"a", f.d}, {"b", second}} {
 		go func() {
-			cmd, err := item.scope.issueCommand(ctx, item.id, "TestOwner/testrepo", authorColumn, routes[authorColumn], workState{enteredAt: base}, sessionBackend)
+			cmd, err := item.scope.issueCommand(ctx, item.id, "TestOwner/testrepo", authorColumn, routes[authorColumn], workState{enteredAt: base})
 			results <- result{item.id, cmd, err}
 		}()
 	}
@@ -218,7 +218,7 @@ func TestConcurrentProjectIssuanceHasOneSharedWinner(t *testing.T) {
 			if r.command.Project != f.kaneo.tasks[r.id]["projectId"] {
 				t.Fatal("winner inherited another project's identity")
 			}
-		} else if !errors.Is(r.err, errPodBusy) {
+		} else if !errors.Is(r.err, errStageBusy) {
 			t.Fatalf("unexpected loser error: %v", r.err)
 		}
 	}
@@ -228,15 +228,15 @@ func TestConcurrentProjectIssuanceHasOneSharedWinner(t *testing.T) {
 }
 
 func TestProjectMoveRejectsLaunchAndReport(t *testing.T) {
-	t.Run("during wake", func(t *testing.T) {
+	t.Run("during Job preparation", func(t *testing.T) {
 		f := newFixture(t)
 		f.addProject("second")
 		f.enqueue("t1", authorColumn, "high", time.Now().Add(-time.Hour))
-		f.d.wake = func(context.Context) error {
+		f.d.workerImage = func(context.Context) (string, error) {
 			f.kaneo.mu.Lock()
 			defer f.kaneo.mu.Unlock()
 			f.kaneo.tasks["t1"]["projectId"] = "second"
-			return nil
+			return testImage, nil
 		}
 		f.reconcile(false)
 		f.wantNoLaunch()

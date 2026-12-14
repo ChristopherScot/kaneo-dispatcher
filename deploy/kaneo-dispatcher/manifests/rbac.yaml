@@ -1,6 +1,3 @@
-# Only what the dispatcher needs: wake the session StatefulSet and exec
-# one command in a session pod, or run one command as a worker Job.
-#
 # Hand-written because homelabctl generates no RBAC, and listed under
 # manifests: in config.yaml so render copies it beside the generated
 # files and kustomization.yaml applies it. The ServiceAccount itself is
@@ -34,20 +31,11 @@ rules:
     resources: ["configmaps"]
     resourceNames: ["kaneo-workflows", "kaneo-commands", "kaneo-promotion"]
     verbs: ["get", "update"]
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create"]
-  # claude-session is read while waking it. claude-task is read for the image
-  # digest argocd-image-updater pins on it, which is what a worker Job runs;
-  # it is never scaled from here.
+  # Read the digest shared by worker and quota Jobs.
   - apiGroups: ["apps"]
-    resources: ["statefulsets"]
-    resourceNames: ["claude-session", "claude-task"]
+    resources: ["deployments"]
+    resourceNames: ["claude-task-image-cache"]
     verbs: ["get"]
-  - apiGroups: ["apps"]
-    resources: ["statefulsets/scale"]
-    resourceNames: ["claude-session"]
-    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

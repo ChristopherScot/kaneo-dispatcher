@@ -28,23 +28,13 @@
 #
 # The seed Job (seed-reference-job.yaml) writes the bucket with the other
 # key; nothing here can.
-#
-# The worker container below is the same worker as ../task/statefulset.yaml
-# runs, on the same image, credentials, identity env, resources and
-# shutdown grace. A secret or variable the worker gains is an edit to both
-# files, with one exception, KANEO_WORKER_BACKEND, explained at its
-# entry; the pod shape (Job vs StatefulSet, emptyDir vs PVC) is what
-# keeps them from being one manifest.
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: kaneo-worker
   namespace: claude-pods
   labels:
-    # Not app=claude-session (session-sleep's pod selection) and not
-    # app=claude-task (the pool StatefulSet's selector): a worker Job
-    # must never be counted, slept or adopted as either. Cleanup is
-    # scoped the same way: kubectl delete jobs --cascade=foreground -n claude-pods -l app=kaneo-worker
+    # This label scopes worker cleanup separately from quota Jobs.
     app: kaneo-worker
     # Mirrored on the Job as run-job.sh mirrors stage, task and command,
     # so Job and pod select alike.
@@ -68,16 +58,9 @@ spec:
         kaneo/backend: job
     spec:
       restartPolicy: Never
-      # What the worker spends after SIGTERM, in sequence: the author
-      # commits and pushes a checkpoint (2 minutes) then reports (30
-      # seconds); the test stage reports (90 seconds) then resets its
-      # scratch (30 seconds). Each tool gets 2 seconds to die after its
-      # kill. 180 covers either path with room; the same figure the
-      # session pods reserve for the same worker.
+      # Leave room after SIGTERM for the author checkpoint and final report.
       terminationGracePeriodSeconds: 180
-      # The session pods' ServiceAccount (cluster-admin, ../rbac.yaml):
-      # the stages already run with it there, and the cards they work
-      # include cluster changes. Narrowing it is its own decision.
+      # This shared ServiceAccount has cluster-admin access for cluster tasks.
       serviceAccountName: claude-session
       # fetch-reference authenticates to Garage with its own read-only key.
       automountServiceAccountToken: false
@@ -127,32 +110,17 @@ spec:
               mountPath: /home/node
       containers:
         - name: worker
-          # run-job.sh replaces this with the digest the claude-task
-          # Application currently pins (argocd-image-updater writes it on
-          # the live StatefulSet) and refuses to launch on a bare tag, so
-          # each attempt records the exact image it ran and a build that
-          # lands on :latest changes only future attempts.
+          # The dispatcher and run-job.sh read the digest from Deployment
+          # claude-task-image-cache. A new build affects future attempts only.
           image: ghcr.io/christopherscot/claude-task:latest
           imagePullPolicy: IfNotPresent
-          # The worker's argv, <stage> <task> <owner/repo> <command>, set
-          # by run-job.sh; the image's entrypoint takes it. The one
-          # placeholder is deliberate: applied unfilled, this Job fails on
-          # usage within seconds instead of booting the entrypoint's
-          # no-argument shape, which would sit idle as a pool pod.
+          # Supply stage, task, owner/repo and command ID. The single
+          # placeholder makes an unrendered Job fail argument validation.
           args: [unfilled-by-run-job.sh]
           env:
-            # Names the backend in every line the worker logs. The worker
-            # has no default for it (its source at KANEO_WORKER_REF says
-            # why). The dispatcher's launch.sh sets "session" in the
-            # worker's environment on a session pod, and would on a pool
-            # pod, so ../task/statefulset.yaml must not set this; the
-            # worker here is PID 1 with no launch.sh above it, so this Job
-            # is the one place "job" can come from. tests/worker-job.sh
-            # holds both halves.
+            # Keep the backend in every worker log line.
             - name: KANEO_WORKER_BACKEND
               value: job
-            # Git identity for commits made by the stages. Same as the
-            # session pods so nothing downstream sees a new author.
             - name: GIT_AUTHOR_NAME
               value: "Chris (claude-pod)"
             - name: GIT_COMMITTER_NAME
@@ -205,8 +173,6 @@ spec:
             - name: claude-oauth
               mountPath: /run/secrets/claude
               readOnly: true
-          # Same reservation and ceiling as the session pods; see
-          # ../statefulset.yaml for the reasoning.
           resources:
             requests:
               cpu: 100m
@@ -214,10 +180,7 @@ spec:
             limits:
               memory: 2Gi
       volumes:
-        # No PersistentVolumeClaim anywhere below, which is the point:
-        # nothing outlives the pod, nothing is shared with another worker,
-        # and nothing has to be attached before a pod can schedule. The
-        # limits are the sizes the session pods' PVCs grew to.
+        # Each attempt starts with a fresh home and workspace.
         - name: home
           emptyDir:
             sizeLimit: 15Gi
@@ -244,7 +207,7 @@ spec:
         - name: git-creds
           secret:
             secretName: claude-git-creds
-        # optional, like the session pods: a pod that starts before an
+        # Optional so a pod that starts before an
         # ExternalSecret has synced should come up and fail the worker's
         # own credential check with a clear message, and so fail the Job,
         # instead of waiting in CreateContainerConfigError.

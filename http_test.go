@@ -16,7 +16,7 @@ func TestJSONResponseValidation(t *testing.T) {
 			if result, err := f.d.reconcile(t.Context(), false); err == nil && len(result.errors) == 0 {
 				t.Fatalf("reconcile accepted invalid board %s", body)
 			}
-			f.wantUntouched()
+			f.wantNoLaunch()
 		})
 	}
 }

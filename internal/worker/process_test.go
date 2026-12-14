@@ -53,61 +53,9 @@ func TestProcessBoundsOutput(t *testing.T) {
 	}
 }
 
-func TestLockAcknowledgmentFencesLaunches(t *testing.T) {
-	dir := t.TempDir()
-	lockPath := filepath.Join(dir, "worker.lock")
-	accepted := filepath.Join(dir, "accepted")
-	lock, err := acquireLock(lockPath, accepted)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lock.Close()
-	raw, err := os.ReadFile(accepted)
-	if err != nil || string(raw) != "accepted\n" {
-		t.Fatalf("launch ack=%q, %v", raw, err)
-	}
-	busy := filepath.Join(dir, "busy")
-	other, err := acquireLock(lockPath, busy)
-	if err == nil {
-		other.Close()
-		t.Fatal("second lock acquisition succeeded")
-	}
-	raw, err = os.ReadFile(busy)
-	if err != nil || string(raw) != "busy\n" {
-		t.Fatalf("busy ack=%q, %v", raw, err)
-	}
-	if err := lock.Close(); err != nil {
-		t.Fatal(err)
-	}
-	// An expired launch acknowledgment must fail and release the newly taken
-	// lock, so a worker cannot execute after its dispatcher abandoned launch.
-	expired := filepath.Join(dir, "expired", "ack")
-	other, err = acquireLock(lockPath, expired)
-	if err == nil {
-		other.Close()
-		t.Fatal("missing ack directory accepted")
-	}
-	other, err = acquireLock(lockPath, "")
-	if err != nil {
-		t.Fatalf("failed acknowledgment retained lock: %v", err)
-	}
-	other.Close()
-	if err := os.WriteFile(lockPath+".stopping", nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if other, err := acquireLock(lockPath, busy); err == nil {
-		other.Close()
-		t.Fatal("shutdown allowed a new command")
-	}
-	raw, err = os.ReadFile(busy)
-	if err != nil || string(raw) != "busy\n" {
-		t.Fatalf("shutdown ack=%q, %v", raw, err)
-	}
-}
-
 func TestLockSurvivesWorkerDeath(t *testing.T) {
 	if dir := os.Getenv("KANEO_LOCK_HELPER"); dir != "" {
-		lock, err := acquireLock(filepath.Join(dir, "worker.lock"), "")
+		lock, err := acquireLock(filepath.Join(dir, "worker.lock"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -149,7 +97,7 @@ func TestLockSurvivesWorkerDeath(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = helper.Wait()
-	if lock, err := acquireLock(filepath.Join(dir, "worker.lock"), ""); err == nil {
+	if lock, err := acquireLock(filepath.Join(dir, "worker.lock")); err == nil {
 		lock.Close()
 		t.Fatal("worker death released lock while child survived")
 	}
@@ -158,7 +106,7 @@ func TestLockSurvivesWorkerDeath(t *testing.T) {
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if lock, err := acquireLock(filepath.Join(dir, "worker.lock"), ""); err == nil {
+		if lock, err := acquireLock(filepath.Join(dir, "worker.lock")); err == nil {
 			lock.Close()
 			return
 		}

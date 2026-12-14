@@ -80,7 +80,7 @@ type workflowTask struct {
 
 // workflowRead shares task, relation, label and activity reads within one
 // planning or validation pass. It is reset after a board write, a rate-limit
-// wait and between launch gates, so a pod wake or an earlier move cannot leave
+// wait and between launch gates, so an earlier move cannot leave
 // the next decision using old board facts. Only successful reads are kept.
 // A pass is sequential; these maps are never shared between requests.
 //
@@ -190,7 +190,7 @@ func (r *workflowRead) taskInRepository(ctx context.Context, id, repo string) (b
 	return ok && strings.EqualFold(actual, repo), err
 }
 
-func (r *workflowRead) taskWork(ctx context.Context, id string, st stage) (workState, error) {
+func (r *workflowRead) taskWork(ctx context.Context, id string, st string) (workState, error) {
 	acts, err := r.taskActivity(ctx, id)
 	if err != nil {
 		return workState{}, err
@@ -199,7 +199,7 @@ func (r *workflowRead) taskWork(ctx context.Context, id string, st stage) (workS
 }
 
 func (r *workflowRead) cardHistory(ctx context.Context, id string) (workState, error) {
-	return r.taskWork(ctx, id, stage{})
+	return r.taskWork(ctx, id, "")
 }
 
 var errWorkflowBlocked = errors.New("workflow blocked")

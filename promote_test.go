@@ -90,7 +90,7 @@ func TestPromoteHoldsWhileAnyActiveColumnHasWork(t *testing.T) {
 			f.enqueue("working", column, "low", time.Now())
 			f.promote(false)
 			f.wantColumns(map[string]string{"waiting": backlogColumn})
-			f.wantUntouched()
+			f.wantNoLaunch()
 		})
 	}
 }
@@ -172,9 +172,8 @@ func TestPromoteFailsClosedWhenUsageIsUnreadable(t *testing.T) {
 	f.wantColumns(map[string]string{"c": backlogColumn})
 }
 
-func TestJobPromotionDoesNotTouchSessions(t *testing.T) {
+func TestPromotionReadsOnlyItsOwnQuotaJob(t *testing.T) {
 	f := promotable(t)
-	f.d.defaultBackend = jobBackend
 	f.enqueue("c", backlogColumn, "medium", time.Now())
 	f.d.usage = func(ctx context.Context) (claudeUsage, error) {
 		return readUsage(ctx, f.d.workerImage, f.d.jobs, f.cluster.CoreV1().Pods(testNamespace))
@@ -219,17 +218,7 @@ func TestJobPromotionDoesNotTouchSessions(t *testing.T) {
 		t.Fatalf("expected the current usage report, got %+v", result.usage)
 	}
 	f.wantColumns(map[string]string{"c": backlogColumn})
-	if got := f.pods.actions(); len(got) != 0 {
-		t.Errorf("promotion touched session pods: %v", got)
-	}
-}
-
-func TestPromoteHoldsWhileAPodIsRunningAStage(t *testing.T) {
-	f := promotable(t)
-	f.pods.busy = true
-	f.enqueue("c", backlogColumn, "medium", time.Now())
-	f.promote(false)
-	f.wantColumns(map[string]string{"c": backlogColumn})
+	f.wantNoLaunch()
 }
 
 func TestPromoteHoldsWhileACommandIsUnacknowledged(t *testing.T) {
@@ -238,7 +227,7 @@ func TestPromoteHoldsWhileACommandIsUnacknowledged(t *testing.T) {
 	f.enqueue("c", backlogColumn, "medium", time.Now())
 	f.promote(false)
 	f.wantColumns(map[string]string{"c": backlogColumn})
-	f.wantUntouched()
+	f.wantNoLaunch()
 }
 
 func TestPromoteReportsACorruptCommandStoreAsAnError(t *testing.T) {
@@ -379,7 +368,7 @@ func TestBacklogMovesLeaveThePromotionStoreAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	work, err := f.d.taskWork(t.Context(), "failed", stage{})
+	work, err := f.d.taskWork(t.Context(), "failed", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,7 +474,6 @@ func TestPromoteSkipsACardNothingDates(t *testing.T) {
 
 func TestPromoteSkipsCardsThatAreNotFreshStandaloneWork(t *testing.T) {
 	f := promotable(t)
-	f.d.defaultBackend = jobBackend
 	f.enqueue("session", backlogColumn, "urgent", time.Now())
 	f.kaneo.labels["session"] = append(f.kaneo.labels["session"], "backend:session")
 	f.enqueue("manual", backlogColumn, "urgent", time.Now())
@@ -508,14 +496,14 @@ func TestPromoteSkipsCardsThatAreNotFreshStandaloneWork(t *testing.T) {
 	})
 }
 
-func TestPromoteWithNoEligibleCardLeavesThePodsAsleep(t *testing.T) {
+func TestPromoteWithoutCandidatesLeavesBoardAlone(t *testing.T) {
 	f := promotable(t)
 	f.enqueue("manual", backlogColumn, "urgent", time.Now())
 	f.kaneo.labels["manual"] = append(f.kaneo.labels["manual"], manualLabel)
 	if _, err := f.d.promote(t.Context(), false); !errors.Is(err, errHeld) {
 		t.Errorf("promote() error = %v, want a hold", err)
 	}
-	f.wantUntouched()
+	f.wantNoLaunch()
 }
 
 func TestPromoteDryRunClaimsAndMovesNothing(t *testing.T) {
@@ -550,7 +538,7 @@ func TestPromoteHoldsWhenAnotherBoardIsBusy(t *testing.T) {
 	f.enqueueProject("second", "working", "in-review", "low", time.Now())
 	f.promote(false)
 	f.wantColumns(map[string]string{"waiting": backlogColumn})
-	f.wantUntouched()
+	f.wantNoLaunch()
 }
 
 func TestPromotePicksTheBestCardAcrossBoards(t *testing.T) {

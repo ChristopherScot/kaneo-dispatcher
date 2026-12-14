@@ -37,7 +37,7 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 				t.Fatal(err)
 			}
 			payload := `{"task":{"id":"a","projectId":"proj"},"stage":"test","repo":"TestOwner/testrepo","dependencyInstructions":"enabled","allowPrerequisiteProposal":true}`
-			command := workerCommand{Project: "proj", Flow: "default", FlowVersion: currentFlowVersion, Repo: "TestOwner/testrepo", ID: "run-a", Stage: "test", Phase: "running", Column: "in-review", Visit: work.enteredAt, Prompt: &commandPrompt{Payload: payload, Digest: digest(payload)}}
+			command := workerCommand{Project: "proj", Flow: "default", FlowVersion: currentFlowVersion, Repo: "TestOwner/testrepo", ID: "run-a", Backend: jobBackend, Stage: "test", Phase: "running", Column: "in-review", Visit: work.enteredAt, Prompt: &commandPrompt{Payload: payload, Digest: digest(payload)}}
 			if err := f.d.saveCommandRecord(ctx, cm, "a", &command); err != nil {
 				t.Fatal(err)
 			}
@@ -73,12 +73,23 @@ func TestWorkerDiscoveredDependency(t *testing.T) {
 					t.Fatalf("recover %v %v", err, out.errors)
 				}
 			}
-			f.pods.busy = true
+			job := testLaunch(t, "a").render(&command)
+			job.Namespace = testNamespace
+			if err := f.cluster.Tracker().Add(job); err != nil {
+				t.Fatal(err)
+			}
 			recover()
 			if f.kaneo.tasks["a"]["status"] != "in-review" {
-				t.Fatal("moved while tester still owns lock")
+				t.Fatal("moved while tester Job is still running")
 			}
-			f.pods.busy = false
+			cm, err = f.d.commandStore(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.d.stageAvailable(ctx, cm, "other", "test"); !errors.Is(err, errStageBusy) {
+				t.Fatalf("yielding tester lost its stage before the Job exited: %v", err)
+			}
+			f.finishJobDelete(job.Name)
 			if scenario == "proposal-lost-create" {
 				var failed sweep
 				if err := f.d.recoverCommands(ctx, &failed); err != nil || len(failed.errors) != 1 || f.kaneo.createAttempts != 1 {

@@ -163,7 +163,7 @@ func (d *dispatcher) operatorRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if errors.Is(err, errCardChanged) || errors.Is(err, errWorkflowBlocked) {
+	if errors.Is(err, errCardChanged) || errors.Is(err, errWorkflowBlocked) || errors.Is(err, errWorkStarted) {
 		http.Error(w, err.Error(), 409)
 		return
 	}
@@ -189,8 +189,8 @@ func (d *dispatcher) changeTarget(ctx context.Context, id string, cmd *workerCom
 	if err != nil {
 		return target, err
 	}
-	// A move to a later hold fences running/issued workers by visit. Uncertain
-	// multi-step reports and merges still require the existing recovery path.
+	// A later visit invalidates the original reports. Submission must
+	// also verify that the previous worker has stopped writing to GitHub.
 	if cmd.Phase != "finished" && !((cmd.Phase == "running" || cmd.Phase == "issued" || cmd.Phase == basePending) && h.enteredAt.After(cmd.Visit)) {
 		return target, blocked("previous command outcome is unresolved")
 	}
@@ -238,6 +238,11 @@ func (d *dispatcher) requestChange(ctx context.Context, cm *corev1.ConfigMap, cm
 	}
 	if cmd.Change != nil && cmd.Change.Hold.Equal(c.Hold) {
 		return blocked("a decision already exists for this hold")
+	}
+	if cmd.Phase == "issued" || cmd.Phase == "running" {
+		if err := d.settleJob(ctx, cmd); err != nil {
+			return err
+		}
 	}
 	if cmd.Phase != "finished" {
 		cmd.Phase = "finished"

@@ -176,7 +176,7 @@ func TestSequentialWorkflowRecoveryAndMergeGates(t *testing.T) {
 	}
 }
 
-func TestWorkflowRejectsInvalidPlansAndRechecksAfterWake(t *testing.T) {
+func TestWorkflowRejectsInvalidPlansAndRechecksAfterJobPreparation(t *testing.T) {
 	ctx := context.Background()
 	t.Run("cycle", func(t *testing.T) {
 		f := workflowFixture(t)
@@ -187,13 +187,13 @@ func TestWorkflowRejectsInvalidPlansAndRechecksAfterWake(t *testing.T) {
 		}
 	})
 	for _, mode := range []string{"paused", "manual"} {
-		t.Run(mode+" during wake", func(t *testing.T) {
+		t.Run(mode+" during Job preparation", func(t *testing.T) {
 			f := workflowFixture(t)
 			_, err := f.d.readWorkflow().workflowParent(ctx, "parent", []string{"a", "b", "c"}, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			f.d.wake = func(context.Context) error {
+			f.d.workerImage = func(context.Context) (string, error) {
 				f.kaneo.mu.Lock()
 				defer f.kaneo.mu.Unlock()
 				if mode == "paused" {
@@ -201,7 +201,7 @@ func TestWorkflowRejectsInvalidPlansAndRechecksAfterWake(t *testing.T) {
 				} else {
 					f.kaneo.labels["parent"] = append(f.kaneo.labels["parent"], manualLabel)
 				}
-				return nil
+				return testImage, nil
 			}
 			err = f.d.runStage(ctx, "TestOwner/testrepo", routes[authorColumn], card{ID: "a"}, authorColumn)
 			if !errors.Is(err, errWorkflowBlocked) {
@@ -712,7 +712,6 @@ func TestStaleSweepFactsCannotAuthorizeLaunch(t *testing.T) {
 		name     string
 		change   func(f *fixture)
 		wantSkip string
-		wantWake bool
 	}{
 		{
 			name:     "repository changed",
@@ -738,7 +737,6 @@ func TestStaleSweepFactsCannotAuthorizeLaunch(t *testing.T) {
 				f.kaneo.activity["child-0"] = append(f.kaneo.activity["child-0"], map[string]string{"type": "status_changed", "createdAt": ago(0), "oldStatus": authorColumn, "newStatus": strandedColumn})
 			},
 			wantSkip: errCardChanged.Error(),
-			wantWake: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -754,9 +752,7 @@ func TestStaleSweepFactsCannotAuthorizeLaunch(t *testing.T) {
 				t.Fatalf("sweep did not stop the launch for %q: %+v", tc.wantSkip, s)
 			}
 			f.wantNoLaunch()
-			if woke := f.pods.wakes() > 0; woke != tc.wantWake {
-				t.Errorf("woke=%v, want %v", woke, tc.wantWake)
-			}
+
 		})
 	}
 }

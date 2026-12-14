@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -22,15 +21,22 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// The embedded template is the homelab repository's job.yaml, byte for
-// byte. The two repositories cannot share a file, so CI holds them equal.
+// Compare the complete typed Job so comment edits can land independently.
 func TestWorkerJobTemplateMatchesHomelab(t *testing.T) {
 	upstream, err := os.ReadFile(homelabPath(t, "claude-pods/worker/job.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(upstream, workerJobTemplate) {
-		t.Fatal("worker-job.yaml differs from claude-pods/worker/job.yaml; copy the homelab file over it, the dispatcher runs the agreed spec and nothing else")
+	var want batchv1.Job
+	if err := yaml.UnmarshalStrict(upstream, &want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := parseWorkerJob()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(&want, got); diff != "" {
+		t.Fatalf("embedded worker Job differs from homelab (-want +got):\n%s", diff)
 	}
 }
 
@@ -63,19 +69,9 @@ func TestRenderMatchesRunJobScript(t *testing.T) {
 	// The one agreed difference: the script names the namespace, the
 	// dispatcher leaves it to its client.
 	got.Namespace = want.Namespace
-	gotJSON, wantJSON := mustJSON(t, got), mustJSON(t, &want)
-	if gotJSON != wantJSON {
-		t.Errorf("render differs from run-job.sh --render\n got: %s\nwant: %s", gotJSON, wantJSON)
+	if diff := cmp.Diff(&want, got); diff != "" {
+		t.Errorf("render differs from run-job.sh --render (-want +got):\n%s", diff)
 	}
-}
-
-func mustJSON(t *testing.T, v any) string {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
 }
 
 // testLaunch is a prepared launch on the embedded template and the test
@@ -153,47 +149,10 @@ func TestJobIsNotPreparedOnAMutableTagOrAnUnlabelableTask(t *testing.T) {
 		t.Errorf("prepareJob on a bare tag = %v, want a refusal saying not digest-pinned", err)
 	}
 	f.d.workerImage = func(context.Context) (string, error) {
-		return "", errors.New("statefulsets.apps \"claude-task\" is forbidden")
+		return "", errors.New("deployments.apps \"claude-task-image-cache\" is forbidden")
 	}
 	if _, err := f.d.prepareJob(t.Context(), "t1"); err == nil || !strings.Contains(err.Error(), "forbidden") {
 		t.Errorf("prepareJob with an unreadable image = %v, want the API server's forbidden error", err)
-	}
-}
-
-func TestBackendLabelSelectsTheBackend(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		jobDefault bool
-		labels     []string
-		want       string
-		refuse     string
-	}{
-		{name: "JobDefault", jobDefault: true, want: jobBackend},
-		{name: "NoSessionAfterCutover", jobDefault: true, labels: []string{"backend:session"}, refuse: "conflicts with the deployment"},
-		{name: "Default", labels: []string{"repo:testrepo"}, want: sessionBackend},
-		{name: "Job", labels: []string{"repo:testrepo", "backend:job"}, want: jobBackend},
-		{name: "Session", labels: []string{"backend:session"}, want: sessionBackend},
-		{name: "Repeated", labels: []string{"backend:job", "backend:job"}, want: jobBackend},
-		{name: "Unknown", labels: []string{"backend:pool"}, refuse: "names no execution backend"},
-		{name: "Both", labels: []string{"backend:job", "backend:session"}, refuse: "more than one execution backend"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture(t)
-			if tc.jobDefault {
-				f.d.defaultBackend = jobBackend
-			}
-			f.kaneo.labels["t1"] = tc.labels
-			got, err := f.d.taskBackend(t.Context(), "t1")
-			if tc.refuse != "" {
-				if !errors.Is(err, errWorkflowBlocked) || !strings.Contains(err.Error(), tc.refuse) {
-					t.Fatalf("err = %v, want a hold saying %q", err, tc.refuse)
-				}
-				return
-			}
-			if err != nil || got != tc.want {
-				t.Fatalf("taskBackend = %q, %v; want %q", got, err, tc.want)
-			}
-		})
 	}
 }
 
@@ -222,20 +181,16 @@ func TestRecordWithoutABackendReadsAsASessionAttempt(t *testing.T) {
 	}
 }
 
-// A card labelled backend:job runs as a Job from either entry path: no
-// wake, no exec into a session pod, one Job named after the command, and
-// the command records the backend it was issued on.
-func TestOptedInCardRunsAsAJobFromEitherEntryPath(t *testing.T) {
+func TestJobFromEitherEntryPath(t *testing.T) {
 	for _, entry := range []string{"webhook", "reconcile"} {
 		t.Run(entry, func(t *testing.T) {
 			f := newFixture(t)
-			f.optIntoJobs()
+			f.stale(authorColumn)
 			if entry == "webhook" {
 				f.signed("/", move("t1", "to-do"))
 			} else {
 				f.reconcile(false)
 			}
-			f.wantUntouched()
 			jobs := f.workerJobs()
 			if len(jobs) != 1 {
 				t.Fatalf("Jobs = %v, want exactly one", jobs)
@@ -255,8 +210,6 @@ func TestOptedInCardRunsAsAJobFromEitherEntryPath(t *testing.T) {
 			}
 			f.wantLog("msg=start project=proj task=T-1 repo=TestOwner/testrepo backend=job job=" + jobs[0].Name)
 			f.wantLog("msg=launched project=proj task=T-1 repo=TestOwner/testrepo backend=job job=" + jobs[0].Name)
-			// The worker on that Job fetches the same frozen prompt and
-			// reports the same way a session worker does.
 			if got := reportTo(t, f, command, "author-started"); got != 200 {
 				t.Fatalf("start from the Job: %d", got)
 			}
@@ -275,7 +228,6 @@ func TestDuplicateDeliveriesShareOneJob(t *testing.T) {
 	if jobs := f.workerJobs(); len(jobs) != 1 {
 		t.Fatalf("Jobs = %v, want exactly one", jobs)
 	}
-	f.wantUntouched()
 }
 
 // A create whose response was lost has still created the Job. The next
@@ -335,60 +287,22 @@ func TestUnstartedJobIsReplacedOnlyOnceItIsGone(t *testing.T) {
 	}
 }
 
-// Switching a card from sessions to Jobs replaces nothing that is still
-// running: the previous session attempt's pod lock is probed first, the
-// way the session path probes it, and the set is woken to probe it.
-func TestSwitchingToJobsWaitsForThePreviousSessionAttempt(t *testing.T) {
+func TestUnfinishedLegacyAttemptPreventsReplacement(t *testing.T) {
 	f := newFixture(t)
-	f.stale("to-do")
-	previous := commandFor(t, f, "to-do")
-	previous.Phase = "running"
-	previous.StartedAt = time.Now().Add(-24 * time.Hour)
-	f.saveRecord("t1", previous)
-	f.optIntoJobs()
-	f.pods.busy = true
-	f.sweepSkips("pod busy")
-	if jobs := f.workerJobs(); len(jobs) != 0 {
-		t.Fatalf("a Job was created beside a running session worker: %v", jobs)
-	}
-	if got := f.pods.actions(); !slices.Equal(got, []string{"wake", "exec"}) {
-		t.Errorf("actions = %q, want the wake and the probe", got)
-	}
-	f.pods.busy = false
-	f.reconcile(false)
-	jobs := f.workerJobs()
-	command, err := f.d.lastCommand(t.Context(), "t1")
-	if err != nil || command == nil || command.ID == previous.ID || command.Backend != jobBackend || len(jobs) != 1 || jobs[0].Name != jobName(command) {
-		t.Fatalf("after the lock was released: command=%+v err=%v jobs=%v; want a new job command and its Job", command, err, jobs)
-	}
-}
-
-// Switching back to sessions settles the previous Job attempt first, and
-// the session launch carries the session backend on its command.
-func TestSwitchingToSessionsSettlesThePreviousJob(t *testing.T) {
-	f := newFixture(t)
-	f.optIntoJobs()
-	f.signed("/", move("t1", "to-do"))
-	previous, err := f.d.lastCommand(t.Context(), "t1")
-	if err != nil || previous == nil {
-		t.Fatalf("lastCommand(t1) = %+v, %v; want the issued command", previous, err)
-	}
-	previous.Phase = "running"
-	previous.StartedAt = time.Now().Add(-24 * time.Hour)
-	f.saveRecord("t1", previous)
-	f.kaneo.labels["t1"] = []string{"repo:testrepo"}
-	f.sweepSkips("is active")
+	f.enqueue("t1", authorColumn, "low", time.Now().Add(-5*time.Hour))
+	old := commandFor(t, f, authorColumn)
+	old.Backend = ""
+	old.IssuedAt = time.Now().Add(-24 * time.Hour)
+	f.saveRecord("t1", old)
+	f.sweepSkips("legacy session command")
+	f.enqueue("other", authorColumn, "urgent", time.Now().Add(-time.Hour))
+	f.signed("/", move("other", authorColumn))
 	f.wantNoLaunch()
-	if err := f.d.jobs.Delete(t.Context(), jobName(previous), metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	old.Phase = "finished"
+	f.saveRecord("t1", old)
 	f.reconcile(false)
-	if l := f.pods.launches(); len(l) != 1 || l[0].pod != "claude-session-0" {
-		t.Fatalf("launches = %v, want one in claude-session-0", l)
-	}
-	command, err := f.d.lastCommand(t.Context(), "t1")
-	if err != nil || command == nil || command.ID == previous.ID || command.Backend != sessionBackend {
-		t.Fatalf("command = %+v, %v; want a new session command", command, err)
+	if tasks := f.launchedTasks(); !slices.Equal(tasks, []string{"other"}) {
+		t.Fatalf("finished session receipt blocked new work: %v", tasks)
 	}
 }
 
@@ -408,18 +322,16 @@ func TestUnpreparableJobIssuesNoCommand(t *testing.T) {
 	if jobs := f.workerJobs(); len(jobs) != 0 {
 		t.Errorf("Jobs = %v, want none", jobs)
 	}
-	f.wantUntouched()
 }
 
 // A mislabelled card is held with its reason and does not stop the sweep.
-func TestUnknownBackendLabelHoldsTheCard(t *testing.T) {
-	f := newFixture(t)
-	f.kaneo.labels["t1"] = []string{"repo:testrepo", "backend:pool"}
-	f.signed("/", move("t1", "to-do"))
-	f.wantUntouched()
-	f.wantLog(`names no execution backend`)
-	if jobs := f.workerJobs(); len(jobs) != 0 {
-		t.Errorf("Jobs = %v, want none", jobs)
+func TestUnsupportedBackendHoldsTheCard(t *testing.T) {
+	for _, label := range []string{"backend:session", "backend:pool"} {
+		f := newFixture(t)
+		f.kaneo.labels["t1"] = []string{"repo:testrepo", label}
+		f.signed("/", move("t1", authorColumn))
+		f.wantNoLaunch()
+		f.wantLog("unsupported execution label")
 	}
 }
 
@@ -507,14 +419,14 @@ func (f *fixture) finishJobDelete(name string) {
 
 // Exercise the cutover barrier at the write, after all launch preflight has
 // passed. The paused dispatcher must still accept an existing worker's result.
-func TestPauseWhileIssuingThenResumeOnJobsAndRollBack(t *testing.T) {
+func TestPauseRacingReservationAllowsReportsAndResumesJobs(t *testing.T) {
 	ctx := t.Context()
 	f := newFixture(t)
 	f.enqueue("t1", authorColumn, "high", time.Now().Add(-time.Hour))
 	f.signed("/", move("t1", authorColumn))
 	original, err := f.d.lastCommand(ctx, "t1")
-	if err != nil || original == nil || original.Backend != sessionBackend {
-		t.Fatalf("session command: %+v, %v", original, err)
+	if err != nil || original == nil || original.Backend != jobBackend {
+		t.Fatalf("initial command: %+v, %v", original, err)
 	}
 	if got := reportTo(t, f, original, "author-started"); got != 200 {
 		t.Fatalf("start: %d", got)
@@ -535,7 +447,8 @@ func TestPauseWhileIssuingThenResumeOnJobsAndRollBack(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	f.enqueue("next", authorColumn, "urgent", time.Now().Add(-time.Hour))
+	// A different stage is free while the author is still running.
+	f.enqueue("next", "in-review", "urgent", time.Now().Add(-time.Hour))
 	raced := false
 	f.d.stateMaps = commandStoreHook{store, func(cm *corev1.ConfigMap) error {
 		if !raced && cm.Data["next"] != "" {
@@ -546,47 +459,30 @@ func TestPauseWhileIssuingThenResumeOnJobsAndRollBack(t *testing.T) {
 	}}
 	f.reconcile(false)
 	if !raced {
-		t.Fatal("reservation did not race pause")
+		t.Fatalf("reservation did not race pause: %s", f.log.String())
 	}
 	if got := reportTo(t, f, original, "author-succeeded"); got != 200 {
 		t.Fatalf("paused worker completion: %d", got)
 	}
 	f.reconcile(false)
 	after, err := f.d.lastCommand(ctx, "next")
-	if err != nil || after != nil || len(f.pods.launches()) != 1 {
+	if err != nil || after != nil || len(f.launchedTasks()) != 1 {
 		t.Fatalf("new work while paused: %+v, %v", after, err)
 	}
-	// A replacement deployment reads the Job default but shares the pause.
-	f.d.defaultBackend = jobBackend
-	f.reconcile(false)
-	if len(f.workerJobs()) != 0 {
-		t.Fatal("rollout opened admission")
+	f.signed("/", move("next", "in-review"))
+	if len(f.workerJobs()) != 1 {
+		t.Fatal("webhook opened admission while paused")
 	}
 	setPause(false)
 	f.reconcile(false)
 	next, err := f.d.lastCommand(ctx, "next")
-	if err != nil || next == nil || next.Backend != jobBackend || len(f.workerJobs()) == 0 {
+	if err != nil || next == nil || next.Backend != jobBackend || len(f.workerJobs()) != 2 {
 		t.Fatalf("default Job command: %+v, %v", next, err)
-	}
-	setPause(true)
-	f.d.defaultBackend = sessionBackend
-	// Existing Job records retain their original backend during rollback.
-	still, err := f.d.lastCommand(ctx, "next")
-	if err != nil || still.Backend != jobBackend {
-		t.Fatalf("rollback rewrote attempt: %+v, %v", still, err)
-	}
-	setPause(false)
-	f.enqueue("rollback", "mergeable", "urgent", time.Now().Add(-time.Hour))
-	f.signed("/", move("rollback", "mergeable"))
-	rolled, err := f.d.lastCommand(ctx, "rollback")
-	if err != nil || rolled == nil || rolled.Backend != sessionBackend {
-		t.Fatalf("rollback command: %+v, %v", rolled, err)
 	}
 }
 
 func TestStartedJobReservesItsStageAcrossTickets(t *testing.T) {
 	f := newFixture(t)
-	f.d.defaultBackend = jobBackend
 	f.enqueue("t1", authorColumn, "low", time.Now().Add(-time.Hour))
 	f.reconcile(false)
 	first, err := f.d.lastCommand(t.Context(), "t1")
@@ -607,30 +503,5 @@ func TestStartedJobReservesItsStageAcrossTickets(t *testing.T) {
 	second, err := f.d.lastCommand(t.Context(), "second")
 	if err != nil || second == nil || second.Backend != jobBackend || second.Phase != "issued" {
 		t.Fatalf("second: %+v, %v", second, err)
-	}
-}
-
-func TestJobAdmissionWaitsForAnotherCardsSessionLock(t *testing.T) {
-	f := newFixture(t)
-	f.enqueue("t1", authorColumn, "low", time.Now().Add(-time.Hour))
-	f.reconcile(false)
-	first, err := f.d.lastCommand(t.Context(), "t1")
-	if err != nil || first == nil || reportTo(t, f, first, "author-started") != 200 {
-		t.Fatalf("start session: %+v, %v", first, err)
-	}
-	f.pods.busy = true
-	f.enqueue("second", authorColumn, "urgent", time.Now().Add(-time.Hour))
-	f.kaneo.labels["second"] = append(f.kaneo.labels["second"], "backend:job")
-	f.reconcile(false)
-	if jobs := f.workerJobs(); len(jobs) != 0 {
-		t.Fatalf("started Jobs alongside the session: %v", jobs)
-	}
-	f.pods.busy = false
-	if got := reportTo(t, f, first, "author-succeeded"); got != 200 {
-		t.Fatalf("finish session: %d", got)
-	}
-	second, err := f.d.lastCommand(t.Context(), "second")
-	if err != nil || second == nil || second.Backend != jobBackend || len(f.workerJobs()) != 1 {
-		t.Fatalf("next Job: %+v, %v", second, err)
 	}
 }
