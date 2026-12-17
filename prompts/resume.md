@@ -36,8 +36,8 @@ work passed review or testing.
    exists upstream, so a plain push is enough.
 
 7. Update the existing pull request for this branch, or open one with
-   gh pr create if none exists. Link the card:
-     Kaneo: {{board_url}}/dashboard/task/{{task}}
+   gh pr create if none exists. Include this exact card reference in the PR body.
+     Kaneo: {{task_ref}}
    Say in the body that the change was produced across more than one run,
    and what each contributed. A reviewer reading a 3,000-line diff is
    owed that context.

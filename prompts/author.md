@@ -83,8 +83,8 @@ the card is what a human reads.
 
 10. Open the PR with gh pr create. If the repo has a
    template at .github/pull_request_template.md, follow its structure.
-   The body must link the card so a reviewer can find the reasoning:
-     Kaneo: {{board_url}}/dashboard/task/{{task}}
+   Include this exact card reference in the PR body so reviewers can find the reasoning.
+     Kaneo: {{task_ref}}
    Then: what changed, why, the checks performed and any applicable
    regression verification, and any reviewer finding you declined with your
    reasoning.
