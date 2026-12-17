@@ -45,6 +45,7 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	var task struct {
 		promptTask
 		WorkspaceID string `json:"workspaceId"`
+		Number      int    `json:"number"`
 	}
 	if err := d.kaneo(ctx, "/task/"+url.PathEscape(id), &task); err != nil {
 		return nil, err
@@ -52,7 +53,11 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	if task.ID != id || task.Project != d.project {
 		return nil, errCardChanged
 	}
-	payload := promptPayload{Version: 1, Task: task.promptTask, Repo: repo, Stage: stage, Branch: d.branchPrefix + id, Comments: []promptComment{}}
+	branch, err := d.assignBranch(ctx, repo, id, task.Number, task.Title)
+	if err != nil {
+		return nil, err
+	}
+	payload := promptPayload{Version: 1, Task: task.promptTask, Repo: repo, Stage: stage, Branch: branch, Comments: []promptComment{}}
 	var activities []promptComment
 	if err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &activities); err != nil {
 		return nil, err
@@ -76,19 +81,15 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		return nil, fmt.Errorf("repository has no default branch")
 	}
 	payload.Base = repository.DefaultBranch
-	payload.BaseSHA, err = d.branchSHA(ctx, repo, payload.Base)
+	payload.BaseSHA, err = d.baseSHA(ctx, repo, payload.Base)
 	if err != nil {
 		return nil, err
 	}
 	payload.BranchSHA, err = d.branchSHA(ctx, repo, payload.Branch)
-	var status *httpStatusError
-	if errors.As(err, &status) && status.Code == http.StatusNotFound {
-		err = nil
-	}
 	if err != nil {
 		return nil, err
 	}
-	pr, err := d.taskPullRequest(ctx, repo, id)
+	pr, err := d.pullRequestOn(ctx, repo, payload.Branch)
 	if err != nil {
 		return nil, err
 	}
@@ -256,6 +257,8 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	return &commandPrompt{Template: mode, TemplateDigest: templateHash, Digest: digest(string(raw)), Payload: string(raw)}, nil
 }
 
+// branchSHA is the commit at the head of branch ref in repo, or "" when the
+// repository has no such branch. Only a failed lookup is an error.
 func (d *dispatcher) branchSHA(ctx context.Context, repo, ref string) (string, error) {
 	var reference struct {
 		Ref    string `json:"ref"`
@@ -264,13 +267,28 @@ func (d *dispatcher) branchSHA(ctx context.Context, repo, ref string) (string, e
 			Type string `json:"type"`
 		} `json:"object"`
 	}
-	if err := d.github(ctx, "/repos/"+repo+"/git/ref/heads/"+url.PathEscape(ref), &reference); err != nil {
+	err := d.github(ctx, "/repos/"+repo+"/git/ref/heads/"+url.PathEscape(ref), &reference)
+	var status *httpStatusError
+	if errors.As(err, &status) && status.Code == http.StatusNotFound {
+		return "", nil
+	}
+	if err != nil {
 		return "", err
 	}
 	if reference.Ref != "refs/heads/"+ref || reference.Object.Type != "commit" || reference.Object.SHA == "" {
 		return "", fmt.Errorf("invalid branch reference for %s", ref)
 	}
 	return reference.Object.SHA, nil
+}
+
+// baseSHA is branchSHA for a branch work is measured against, which a
+// repository cannot be without.
+func (d *dispatcher) baseSHA(ctx context.Context, repo, base string) (string, error) {
+	sha, err := d.branchSHA(ctx, repo, base)
+	if err == nil && sha == "" {
+		err = fmt.Errorf("repository %s has no %s branch", repo, base)
+	}
+	return sha, err
 }
 
 // A fetch does not start work or change the command. The worker saves the
@@ -329,22 +347,18 @@ func (d *dispatcher) validatePromptStart(ctx context.Context, command *workerCom
 	if err := json.Unmarshal([]byte(command.Prompt.Payload), &payload); err != nil {
 		return err
 	}
-	base, err := d.branchSHA(ctx, command.Repo, payload.Base)
+	base, err := d.baseSHA(ctx, command.Repo, payload.Base)
 	if err != nil {
 		return err
 	}
 	branch, err := d.branchSHA(ctx, command.Repo, payload.Branch)
-	var status *httpStatusError
-	if errors.As(err, &status) && status.Code == http.StatusNotFound {
-		err = nil
-	}
 	if err != nil {
 		return err
 	}
 	if branch != payload.BranchSHA {
 		return blocked("prompt's repository revision changed; await a replacement command")
 	}
-	pr, err := d.taskPullRequest(ctx, command.Repo, payload.Task.ID)
+	pr, err := d.pullRequestOn(ctx, command.Repo, payload.Branch)
 	if err != nil {
 		return err
 	}

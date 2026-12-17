@@ -29,7 +29,7 @@ rules:
     verbs: ["create"]
   - apiGroups: [""]
     resources: ["configmaps"]
-    resourceNames: ["kaneo-workflows", "kaneo-commands", "kaneo-promotion"]
+    resourceNames: ["kaneo-workflows", "kaneo-commands", "kaneo-promotion", "kaneo-branches"]
     verbs: ["get", "update"]
   # Read the digest shared by worker and quota Jobs.
   - apiGroups: ["apps"]

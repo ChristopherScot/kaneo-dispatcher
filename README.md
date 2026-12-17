@@ -29,7 +29,8 @@ The dispatcher owns board transitions in `ticket_fsm.go` and `workflow_fsm.go`.
 5. Reserve the stage and save the frozen command in `kaneo-commands`
    before creating a Job. The Job runs independently of the dispatcher.
    Its arguments are stage, raw task ID, repository and command ID. The
-   human-readable ticket number is for logs only.
+   human-readable ticket number is for logs and, through the recorded
+   task branch below, for branch names; it never identifies a task.
 
 `POST /reconcile`, behind the same signature, checks active and human-review
 cards for a merged PR and moves them to Done. It uses the newest matching
@@ -228,6 +229,48 @@ reason to the card and holds the merge. Each fresh Job reads its assigned
 repository from GitHub. Repository access still depends on the GitHub token,
 including access to private repositories. A conflicting local checkout is
 preserved for the lifetime of the pod.
+
+## Task branches
+
+Every task works on exactly one branch, and the dispatcher is the only thing
+that names it. The name is decided when the first command for a task is
+issued and recorded under the raw task ID in the runtime `kaneo-branches`
+ConfigMap. Every later read uses that record: the frozen prompt of each
+command, the PR lookup behind completion and dependency gates, merge
+authorization, revert evidence and operator changes. Editing the title or
+the project key afterwards changes nothing.
+
+A new task is named `fix/<project key>-<number>`, the ticket ID Kaneo shows
+and resolves at `/task/by-ticket-id/`, plus a short slug of its title at
+assignment time, for example `fix/CLA-32-use-readable-branch-names`. The
+exact slug rules and the record's semantics live with the code in
+`branches.go`. A task Kaneo cannot number, or whose project key cannot name
+a Git ref, keeps the legacy name `fix/<task-id>`. So does a new task whose
+readable name already has a branch or PR on GitHub or is recorded for
+another task. `KANEO_BRANCH_PREFIX` sets
+the `fix/` prefix.
+
+Tasks worked before branches were recorded live on `fix/<task-id>`. A task
+without a record reads as that name, so a merged legacy PR still completes
+its card and releases its dependents. When the first new command for such a
+task is issued, the dispatcher looks on GitHub for the legacy branch and for
+any PR from it; if either exists, the legacy name is recorded and the work
+resumes there, with every commit and PR in place. No migration moves commits
+or reopens PRs. The record is written once, through a resourceVersion
+conditional write, so two replicas issuing the first command agree on one
+name.
+
+The contract for workers, including homelab's `claude-pods/worker`: the Job
+argv carries the raw task ID and never a branch. The branch is the `branch`
+field of the frozen command payload from `POST /worker-command`, and it is
+the only branch a worker may check out, push a checkpoint to or list PRs for.
+Workers must not derive a branch from the task ID, the ticket ID or the
+title. The raw task ID remains the identity in every report, dependency file
+and board write. A fresh Job recovers the branch from the payload alone, with
+no prior checkout. Preserve `kaneo-branches` with the other runtime maps: a
+task whose record is lost reads as its legacy name again, and an unfinished
+readable branch then needs its record restored by hand (key: the task ID;
+value: the branch as a JSON string) before its next command.
 
 ## Priority queues
 
@@ -752,6 +795,7 @@ worker-job.yaml the worker Job, copied from homelab's claude-pods/worker/job.yam
 queue.go       priority/FIFO ordering and durable stage admission
 http.go        authenticated JSON requests and response validation
 reconcile.go   the sweep, and the GitHub questions it asks
+branches.go    the one recorded branch per task, and how a new task gets its name
 promote.go     the daily backlog promotion and its gates
 usage.go       the work account’s quota check in usage-job.yaml
 workflow.go    dependency gates and durable sequential parent queues
@@ -799,8 +843,8 @@ Before changing an incompatible command protocol, pause new reservations
 and drain existing attempts. Deploy compatible workers and dispatcher
 through GitOps. Confirm Argo CD sync, the running dispatcher revision, the
 image pinned on the task cache, signed dry reconciliation, and the strict
-v1 worker acknowledgment. Preserve `kaneo-commands`, `kaneo-workflows` and
-`kaneo-promotion` across upgrades and rollbacks. Exercise an unlabelled
+v1 worker acknowledgment. Preserve `kaneo-commands`, `kaneo-workflows`,
+`kaneo-promotion` and `kaneo-branches` across upgrades and rollbacks. Exercise an unlabelled
 disposable card through author, test and merge. Check that a gracefully
 interrupted author pushes a checkpoint and that a fresh Job resumes its SHA.
 

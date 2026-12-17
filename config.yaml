@@ -91,6 +91,7 @@ patches:
 # Rolling updates can overlap. Replicas reserve commands using the
 # resource version of kaneo-commands. Each command names one Job.
 # kaneo-workflows holds the shared sequential workflow decisions.
+# kaneo-branches holds the one recorded branch name per task.
 resources:
     cpuRequest: 10m
     memoryRequest: 32Mi

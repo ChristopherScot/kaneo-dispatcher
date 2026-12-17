@@ -485,8 +485,16 @@ type pullRequest struct {
 }
 
 func (d *dispatcher) taskPullRequest(ctx context.Context, repo, id string) (*pullRequest, error) {
+	branch, err := d.taskBranch(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return d.pullRequestOn(ctx, repo, branch)
+}
+
+// pullRequestOn is the newest PR from branch in repo, in any state, or nil.
+func (d *dispatcher) pullRequestOn(ctx context.Context, repo, branch string) (*pullRequest, error) {
 	owner, _, _ := strings.Cut(repo, "/")
-	branch := d.branchPrefix + id
 	var newest *pullRequest
 	for page := 1; ; page++ {
 		q := url.Values{"head": {owner + ":" + branch}, "state": {"all"}, "per_page": {"100"}, "page": {fmt.Sprint(page)}, "sort": {"created"}, "direction": {"desc"}}

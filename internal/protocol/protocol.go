@@ -51,17 +51,20 @@ type Payload struct {
 	Repo                      string        `json:"repo"`
 	Stage                     string        `json:"stage"`
 	Mode                      string        `json:"mode"`
-	Branch                    string        `json:"branch"`
-	Base                      string        `json:"base"`
-	BaseSHA                   string        `json:"baseSHA"`
-	BranchSHA                 string        `json:"branchSHA"`
-	PR                        int           `json:"pr"`
-	HeadSHA                   string        `json:"headSHA"`
-	Reworks                   int           `json:"reworks"`
-	TimeoutSeconds            int           `json:"timeoutSeconds"`
-	Result                    string        `json:"result"`
-	Instructions              string        `json:"instructions"`
-	Comments                  []Comment     `json:"comments"`
+	// Branch is the only branch this command may check out, push to or
+	// look up PRs on. The dispatcher records it once per task; a worker
+	// never derives it from the task ID, ticket ID or title.
+	Branch         string    `json:"branch"`
+	Base           string    `json:"base"`
+	BaseSHA        string    `json:"baseSHA"`
+	BranchSHA      string    `json:"branchSHA"`
+	PR             int       `json:"pr"`
+	HeadSHA        string    `json:"headSHA"`
+	Reworks        int       `json:"reworks"`
+	TimeoutSeconds int       `json:"timeoutSeconds"`
+	Result         string    `json:"result"`
+	Instructions   string    `json:"instructions"`
+	Comments       []Comment `json:"comments"`
 }
 
 // Dependency names an existing Kaneo task in the command's project.

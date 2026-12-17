@@ -47,6 +47,7 @@ type stubKaneo struct {
 	board           any // what /task/tasks/{project} returns
 	hits            int
 	tasks           map[string]map[string]any
+	projectSlug     string // the project key tickets are shown under; "" leaves tasks their legacy branches
 	puts            int
 	secondPageTask  string
 	createAttempts  int
@@ -166,6 +167,8 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			columns = append(columns, map[string]any{"slug": status, "tasks": tasks})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": project, "workspaceId": "workspace", "columns": columns}, "pagination": map[string]int{"page": page, "totalPages": totalPages, "total": len(s.tasks)}})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/project/"):
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": strings.TrimPrefix(r.URL.Path, "/api/project/"), "slug": s.projectSlug})
 	case strings.HasPrefix(r.URL.Path, "/api/task/"):
 		id := strings.TrimPrefix(r.URL.Path, "/api/task/")
 		if r.Method == http.MethodPut {
@@ -212,8 +215,12 @@ type stubGitHub struct {
 	behind int
 	mu     sync.Mutex
 	prs    map[string][]map[string]any
-	fail   int // non-zero: answer everything with this status
-	hits   []string
+	// refs is branch heads beyond what the PRs imply: a SHA for a branch
+	// nothing has a PR from, "" for a branch deleted after its PR. main
+	// has the head base-sha unless refs says otherwise.
+	refs map[string]string
+	fail int // non-zero: answer everything with this status
+	hits []string
 }
 
 func (s *stubGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -228,8 +235,16 @@ func (s *stubGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.Contains(r.URL.Path, "/git/ref/heads/"):
 		ref := strings.SplitN(r.URL.Path, "/git/ref/heads/", 2)[1]
-		if ref == "main" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"ref": "refs/heads/" + ref, "object": map[string]string{"type": "commit", "sha": "base-sha"}})
+		sha, known := s.refs[ref]
+		if !known && ref == "main" {
+			sha, known = "base-sha", true
+		}
+		if known && sha == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if known {
+			_ = json.NewEncoder(w).Encode(map[string]any{"ref": "refs/heads/" + ref, "object": map[string]string{"type": "commit", "sha": sha}})
 			return
 		}
 		for _, list := range s.prs {
