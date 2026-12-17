@@ -62,7 +62,11 @@ func (d *dispatcher) taskBranch(ctx context.Context, id string) (string, error) 
 // first call for a task decides it and records it; every later call reads
 // the record. The decision keeps the legacy name while GitHub holds a branch
 // or a PR under it, so an upgrade cannot orphan unfinished work, and
-// otherwise names the branch after the ticket a human reads.
+// otherwise names the branch after the ticket a human reads. A ticket ID is
+// not unique over time (a project key can be changed or reused, and a new
+// project numbers from 1 again), so a readable name GitHub already holds is
+// someone else's work; the task then keeps the legacy name, which only it
+// can own and which the probe above has just found free.
 func (d *projectDispatcher) assignBranch(ctx context.Context, repo, id string, number int, title string) (string, error) {
 	branch, err := d.recordedBranch(ctx, id)
 	if err != nil || branch != "" {
@@ -86,6 +90,13 @@ func (d *projectDispatcher) assignBranch(ctx context.Context, repo, id string, n
 	branch = d.branchPrefix + ticket
 	if slug := branchSlug(title); slug != "" {
 		branch += "-" + slug
+	}
+	taken, err := d.branchEstablished(ctx, repo, branch)
+	if err != nil {
+		return "", err
+	}
+	if taken {
+		branch = legacy
 	}
 	return d.recordBranch(ctx, id, branch)
 }

@@ -148,3 +148,47 @@ func TestBranchSlugIsShortAndGitSafe(t *testing.T) {
 		}
 	})
 }
+
+// A ticket ID is not unique over time: a project key can be changed or
+// reused, and a new project numbers its tasks from 1 again. When the
+// readable name already holds someone else's branch or PR, a fresh task
+// must not inherit it; it takes fix/<task-id>, which only it can own.
+func TestReadableNameTakenByAnotherTaskFallsBackToTheTaskID(t *testing.T) {
+	const taken = "fix/CLA-32-fix-tests"
+	foreign := func(state, merged string) []map[string]any {
+		pr := openPR("foreign-sha")[0]
+		pr["number"], pr["state"], pr["head"].(map[string]any)["ref"] = 9, state, taken
+		if merged != "" {
+			pr["merged_at"] = merged
+		}
+		return []map[string]any{pr}
+	}
+	for _, tc := range []struct {
+		name string
+		prs  []map[string]any
+		ref  string
+	}{
+		{name: "merged PR", prs: foreign("closed", "2026-01-01T00:00:00Z")},
+		{name: "open PR", prs: foreign("open", ""), ref: "foreign-sha"},
+		{name: "branch, no PR", ref: "foreign-sha"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.readableTask("to-do")
+			f.kaneo.tasks["t1"]["title"] = "Fix tests"
+			if tc.prs != nil {
+				f.github.prs["TestOwner:"+taken] = tc.prs
+			}
+			f.github.refs = map[string]string{"fix/t1": "", taken: tc.ref}
+			author := commandFor(t, f, "to-do")
+			if p := reviewPayload(t, author.Prompt); p.Branch != "fix/t1" || p.PR != 0 || author.Prompt.Template != "author" {
+				t.Fatalf("fresh task got %s on %q with PR %d, want author on fix/t1 and no PR", author.Prompt.Template, p.Branch, p.PR)
+			}
+			f.readableTask("in-progress")
+			f.kaneo.tasks["t1"]["title"] = "Fix tests"
+			if s := f.reconcile(false); len(s.completed) != 0 || f.kaneo.tasks["t1"]["status"] == "done" {
+				t.Fatalf("sweep = %+v, status = %v; another task's PR completed a fresh card", s, f.kaneo.tasks["t1"]["status"])
+			}
+		})
+	}
+}
