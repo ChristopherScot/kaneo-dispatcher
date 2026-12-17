@@ -41,8 +41,9 @@ the card is what a human reads.
    Reversible cluster changes are fine to make.
 
 4. Branch: {{branch}}
-   Use the supplied branch {{branch}}. The branch name is the only link between the pull request and the card
-   that survives a force-push or a retitle, so it must be exactly this.
+   Use the supplied branch {{branch}}. The dispatcher recorded this name for
+   the card and finds the pull request by it, so it must be exactly this. Do
+   not derive a branch from the card's ID or title.
 
 5. Implement the smallest correct fix.
 

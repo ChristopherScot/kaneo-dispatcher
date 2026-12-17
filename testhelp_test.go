@@ -47,6 +47,7 @@ type stubKaneo struct {
 	board           any // what /task/tasks/{project} returns
 	hits            int
 	tasks           map[string]map[string]any
+	projectSlug     string // the project key tickets are shown under; "" leaves tasks their legacy branches
 	puts            int
 	secondPageTask  string
 	createAttempts  int
@@ -166,6 +167,8 @@ func (s *stubKaneo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			columns = append(columns, map[string]any{"slug": status, "tasks": tasks})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": project, "workspaceId": "workspace", "columns": columns}, "pagination": map[string]int{"page": page, "totalPages": totalPages, "total": len(s.tasks)}})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/project/"):
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": strings.TrimPrefix(r.URL.Path, "/api/project/"), "slug": s.projectSlug})
 	case strings.HasPrefix(r.URL.Path, "/api/task/"):
 		id := strings.TrimPrefix(r.URL.Path, "/api/task/")
 		if r.Method == http.MethodPut {

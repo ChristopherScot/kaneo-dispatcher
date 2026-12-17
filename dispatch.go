@@ -43,7 +43,7 @@ var routes = map[string]string{
 type dispatcher struct {
 	operatorKeys   operatorKeys
 	owner          string                   // GitHub owner allowed for all worker stages
-	branchPrefix   string                   // a stage branches from the task id; the sweep looks it up
+	branchPrefix   string                   // every task branch starts with this; see branchMap
 	projects       []projectConfig          // allowlist for new work
 	reviewProfiles map[string]reviewProfile // immutable after startup
 	kaneoURL       string
@@ -159,12 +159,15 @@ type card struct {
 	Description string `json:"description"`
 	Status      string `json:"status"`
 	Project     string `json:"projectId"`
-	// ID is the raw task id. It is what a stage is handed, so it is what
-	// names the branch (fix/<ID>) and what the sweep looks up on GitHub:
-	// PR #98 is on fix/d3kgbstyuu5mmygqtorppai2, not fix/CLA-13.
+	// ID is the raw task id. It is what a stage is handed and what every
+	// command, report, dependency and board write names. It also keys the
+	// task's recorded branch (see branchMap), which is what the sweep looks
+	// up on GitHub.
 	ID string `json:"id"`
 	// TicketID is the CLA-13 a human reads. Display only - the webhook
-	// payload does not even carry it.
+	// payload does not even carry it. The branch a new task gets is named
+	// after the same key and number, read from Kaneo when the branch is
+	// assigned; see assignBranch.
 	TicketID string `json:"ticketId"`
 	// CreatedAt is the sweep's clock for a card that was never moved.
 	CreatedAt  string `json:"createdAt"`

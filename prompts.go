@@ -45,6 +45,7 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	var task struct {
 		promptTask
 		WorkspaceID string `json:"workspaceId"`
+		Number      int    `json:"number"`
 	}
 	if err := d.kaneo(ctx, "/task/"+url.PathEscape(id), &task); err != nil {
 		return nil, err
@@ -52,7 +53,11 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	if task.ID != id || task.Project != d.project {
 		return nil, errCardChanged
 	}
-	payload := promptPayload{Version: 1, Task: task.promptTask, Repo: repo, Stage: stage, Branch: d.branchPrefix + id, Comments: []promptComment{}}
+	branch, err := d.assignBranch(ctx, repo, id, task.Number, task.Title)
+	if err != nil {
+		return nil, err
+	}
+	payload := promptPayload{Version: 1, Task: task.promptTask, Repo: repo, Stage: stage, Branch: branch, Comments: []promptComment{}}
 	var activities []promptComment
 	if err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &activities); err != nil {
 		return nil, err
