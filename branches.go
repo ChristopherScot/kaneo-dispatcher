@@ -64,9 +64,9 @@ func (d *dispatcher) taskBranch(ctx context.Context, id string) (string, error) 
 // or a PR under it, so an upgrade cannot orphan unfinished work, and
 // otherwise names the branch after the ticket a human reads. A ticket ID is
 // not unique over time (a project key can be changed or reused, and a new
-// project numbers from 1 again), so a readable name GitHub already holds is
-// someone else's work; the task then keeps the legacy name, which only it
-// can own.
+// project numbers from 1 again), so a readable name GitHub already holds,
+// or that recordBranch finds recorded for another task, is someone else's
+// work; the task then keeps the legacy name, which only it can own.
 func (d *projectDispatcher) assignBranch(ctx context.Context, repo, id string, number int, title string) (string, error) {
 	branch, err := d.recordedBranch(ctx, id)
 	if err != nil || branch != "" {
@@ -111,11 +111,11 @@ func (d *dispatcher) branchEstablished(ctx context.Context, repo, branch string)
 	return pr != nil, err
 }
 
-// recordBranch records branch for id unless a record already exists, and
+// recordBranch records a name for id unless a record already exists, and
 // returns whichever name is recorded afterwards: of two replicas issuing
-// the first command at once, the second reads the first's choice. A name
-// already recorded for another task, which may have no commits on GitHub
-// yet, is that task's, so id is recorded under its legacy name instead.
+// the first command at once, the second reads the first's choice. The name
+// is branch, or id's legacy name when branch is already recorded for
+// another task, whose work may not be on GitHub yet.
 func (d *dispatcher) recordBranch(ctx context.Context, id, branch string) (string, error) {
 	var recorded string
 	err := updateStateMap(ctx, d.stateMaps, branchMap, func(cm *corev1.ConfigMap) (stateWrite, error) {
@@ -125,12 +125,8 @@ func (d *dispatcher) recordBranch(ctx context.Context, id, branch string) (strin
 			return stateWrite{}, err
 		}
 		recorded = branch
-		raw, err := json.Marshal(branch)
-		if err != nil {
-			return stateWrite{}, err
-		}
-		for _, other := range cm.Data {
-			if other == string(raw) {
+		for key := range cm.Data {
+			if other, err := readBranch(cm, key); err == nil && other == branch {
 				recorded = d.branchPrefix + id
 				break
 			}
