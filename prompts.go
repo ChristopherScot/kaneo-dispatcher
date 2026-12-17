@@ -85,15 +85,14 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	if err != nil {
 		return nil, err
 	}
-	payload.BranchSHA, err = d.branchSHA(ctx, repo, payload.Branch)
-	var status *httpStatusError
-	if errors.As(err, &status) && status.Code == http.StatusNotFound {
-		err = nil
+	if payload.BaseSHA == "" {
+		return nil, fmt.Errorf("repository %s has no %s branch", repo, payload.Base)
 	}
+	payload.BranchSHA, err = d.branchSHA(ctx, repo, payload.Branch)
 	if err != nil {
 		return nil, err
 	}
-	pr, err := d.taskPullRequest(ctx, repo, id)
+	pr, err := d.pullRequestOn(ctx, repo, payload.Branch)
 	if err != nil {
 		return nil, err
 	}
@@ -261,6 +260,8 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 	return &commandPrompt{Template: mode, TemplateDigest: templateHash, Digest: digest(string(raw)), Payload: string(raw)}, nil
 }
 
+// branchSHA is the commit at the head of branch ref in repo, or "" when the
+// repository has no such branch. Only a failed lookup is an error.
 func (d *dispatcher) branchSHA(ctx context.Context, repo, ref string) (string, error) {
 	var reference struct {
 		Ref    string `json:"ref"`
@@ -269,7 +270,12 @@ func (d *dispatcher) branchSHA(ctx context.Context, repo, ref string) (string, e
 			Type string `json:"type"`
 		} `json:"object"`
 	}
-	if err := d.github(ctx, "/repos/"+repo+"/git/ref/heads/"+url.PathEscape(ref), &reference); err != nil {
+	err := d.github(ctx, "/repos/"+repo+"/git/ref/heads/"+url.PathEscape(ref), &reference)
+	var status *httpStatusError
+	if errors.As(err, &status) && status.Code == http.StatusNotFound {
+		return "", nil
+	}
+	if err != nil {
 		return "", err
 	}
 	if reference.Ref != "refs/heads/"+ref || reference.Object.Type != "commit" || reference.Object.SHA == "" {
@@ -339,10 +345,6 @@ func (d *dispatcher) validatePromptStart(ctx context.Context, command *workerCom
 		return err
 	}
 	branch, err := d.branchSHA(ctx, command.Repo, payload.Branch)
-	var status *httpStatusError
-	if errors.As(err, &status) && status.Code == http.StatusNotFound {
-		err = nil
-	}
 	if err != nil {
 		return err
 	}

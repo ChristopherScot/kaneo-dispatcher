@@ -215,8 +215,11 @@ type stubGitHub struct {
 	behind int
 	mu     sync.Mutex
 	prs    map[string][]map[string]any
-	fail   int // non-zero: answer everything with this status
-	hits   []string
+	// refs is branch heads beyond what the PRs imply: a SHA for a branch
+	// nothing has a PR from, "" for a branch deleted after its PR.
+	refs map[string]string
+	fail int // non-zero: answer everything with this status
+	hits []string
 }
 
 func (s *stubGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -231,8 +234,15 @@ func (s *stubGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.Contains(r.URL.Path, "/git/ref/heads/"):
 		ref := strings.SplitN(r.URL.Path, "/git/ref/heads/", 2)[1]
-		if ref == "main" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"ref": "refs/heads/" + ref, "object": map[string]string{"type": "commit", "sha": "base-sha"}})
+		if sha, known := s.refs[ref]; known || ref == "main" {
+			if !known {
+				sha = "base-sha"
+			}
+			if sha == "" {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ref": "refs/heads/" + ref, "object": map[string]string{"type": "commit", "sha": sha}})
 			return
 		}
 		for _, list := range s.prs {

@@ -2,7 +2,6 @@ package main
 
 import (
 	"os/exec"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -27,13 +26,16 @@ func TestNewTaskBranchNamesTheTicketAndSurvivesTitleEdits(t *testing.T) {
 	if got := reviewPayload(t, author.Prompt).Branch; got != readableBranch {
 		t.Fatalf("branch = %q, want %q", got, readableBranch)
 	}
-	if !slices.ContainsFunc(f.github.calls(), func(call string) bool { return strings.Contains(call, "/pulls?") && strings.Contains(call, "head=TestOwner%3Afix%2FCLA-32-") }) {
+	lookedUp := false
+	for _, call := range f.github.calls() {
+		lookedUp = lookedUp || strings.Contains(call, "/pulls?") && strings.Contains(call, "head=TestOwner%3Afix%2FCLA-32-")
+	}
+	if !lookedUp {
 		t.Errorf("PR lookup did not use the ticket branch: %v", f.github.calls())
 	}
 	// The title changes; the branch the author pushed to must not.
+	f.readableTask("in-review")
 	f.kaneo.tasks["t1"]["title"] = "Renamed after the author started"
-	f.stale("in-review")
-	f.kaneo.tasks["t1"]["number"] = 32
 	pr := openPR("abc")[0]
 	pr["head"].(map[string]any)["ref"] = readableBranch
 	f.github.prs["TestOwner:"+readableBranch] = []map[string]any{pr}
@@ -45,21 +47,29 @@ func TestNewTaskBranchNamesTheTicketAndSurvivesTitleEdits(t *testing.T) {
 }
 
 // Work that began before branches were recorded lives on fix/<task-id>. The
-// first command after the upgrade must resume it there, whether a PR is open
-// or only pushed commits exist, and record that name so nothing later renames it.
+// first command after the upgrade must resume it there, whatever GitHub still
+// holds of it, and record that name so nothing later renames it.
 func TestLegacyTaskBranchIsResumedNotRenamed(t *testing.T) {
-	for _, state := range []string{"open", "closed"} {
-		t.Run(state+" PR", func(t *testing.T) {
+	for _, tc := range []struct{ name, prState, ref, mode string }{
+		{"open PR", "open", "abc", "resume"},
+		{"closed PR, branch kept", "closed", "abc", "resume"},
+		{"merged PR, branch deleted", "closed", "", "author"},
+		{"pushed commits, no PR", "", "abc", "resume"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			f.readableTask("to-do")
-			pr := openPR("abc")[0]
-			pr["state"] = state
-			f.github.prs["TestOwner:fix/t1"] = []map[string]any{pr}
-			command := commandFor(t, f, "to-do")
-			if p := reviewPayload(t, command.Prompt); p.Branch != "fix/t1" || command.Prompt.Template != "resume" {
-				t.Fatalf("legacy work got %s on %q, want resume on fix/t1", command.Prompt.Template, p.Branch)
+			if tc.prState != "" {
+				pr := openPR("abc")[0]
+				pr["state"] = tc.prState
+				f.github.prs["TestOwner:fix/t1"] = []map[string]any{pr}
 			}
-			if branch, err := f.d.taskBranch(t.Context(), "t1"); err != nil || branch != "fix/t1" {
+			f.github.refs = map[string]string{"fix/t1": tc.ref}
+			command := commandFor(t, f, "to-do")
+			if p := reviewPayload(t, command.Prompt); p.Branch != "fix/t1" || command.Prompt.Template != tc.mode {
+				t.Fatalf("legacy work got %s on %q, want %s on fix/t1", command.Prompt.Template, p.Branch, tc.mode)
+			}
+			if branch, err := f.d.recordedBranch(t.Context(), "t1"); err != nil || branch != "fix/t1" {
 				t.Fatalf("recorded branch = %q, %v; want fix/t1", branch, err)
 			}
 		})
@@ -83,18 +93,22 @@ func TestMergedRecordedBranchCompletesTheCard(t *testing.T) {
 }
 
 func TestBranchSlugIsShortAndGitSafe(t *testing.T) {
+	_, gitErr := exec.LookPath("git")
+	if gitErr != nil {
+		t.Log("git not found; slugs are not checked with git check-ref-format")
+	}
 	for title, want := range map[string]string{
 		"Use readable branch names: durable refs!": "use-readable-branch-names-durable-refs",
 		"  --Fix (the) Thing--  ":                  "fix-the-thing",
 		"Ünïcödé only ✓":                           "n-c-d-only",
 		"!!!":                                      "",
 		"a-very-long-title-that-keeps-going-past-the-limit-of-forty": "a-very-long-title-that-keeps-going-past",
-		"supercalifragilisticexpialidociousandthensomemoreletters": "supercalifragilisticexpialidociousandthe",
+		"supercalifragilisticexpialidociousandthensomemoreletters":   "supercalifragilisticexpialidociousandthe",
 	} {
 		if got := branchSlug(title); got != want {
 			t.Errorf("branchSlug(%q) = %q, want %q", title, got, want)
 		}
-		if _, err := exec.LookPath("git"); err != nil || want == "" {
+		if gitErr != nil || want == "" {
 			continue
 		}
 		if out, err := exec.Command("git", "check-ref-format", "--branch", "fix/CLA-32-"+want).CombinedOutput(); err != nil {

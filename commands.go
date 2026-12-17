@@ -892,6 +892,9 @@ func (d *dispatcher) authorizeGitHub(ctx context.Context, cm *corev1.ConfigMap, 
 	if err != nil {
 		return err
 	}
+	if base == "" {
+		return fmt.Errorf("repository %s has no %s branch", command.Repo, repository.DefaultBranch)
+	}
 	if err := d.checkBase(ctx, command.Repo, pr.Number, base, report.SHA); err != nil {
 		return err
 	}

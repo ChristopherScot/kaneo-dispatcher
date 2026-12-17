@@ -485,6 +485,7 @@ type stateWrite struct {
 // named map, retrying the read and the decision when another writer got
 // there first. An error from decide ends the update with nothing written.
 func updateStateMap(ctx context.Context, maps typedcorev1.ConfigMapInterface, name string, decide func(*corev1.ConfigMap) (stateWrite, error)) error {
+	lostRace := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }
 	return retry.OnError(retry.DefaultBackoff, lostRace, func() error {
 		cm, err := loadStateMap(ctx, maps, name)
 		if err != nil {

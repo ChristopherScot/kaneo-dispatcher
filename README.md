@@ -244,7 +244,8 @@ A new task is named `fix/<project key>-<number>` plus an optional slug of its
 title at assignment time, for example `fix/CLA-32-use-readable-branch-names`.
 The key and number are what Kaneo shows as the ticket ID and resolves at
 `/task/by-ticket-id/`. The slug is the title as lowercase ASCII words joined
-by hyphens, at most 40 characters, cut at a word boundary. A task Kaneo
+by hyphens, at most 40 characters, cut at the last word boundary within
+that limit. A task Kaneo
 cannot number, or whose project key cannot name a Git ref, keeps the legacy
 name `fix/<task-id>`. `KANEO_BRANCH_PREFIX` sets the `fix/` prefix.
 
