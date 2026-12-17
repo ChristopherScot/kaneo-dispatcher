@@ -42,13 +42,17 @@ func digest(text string) string {
 func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatcher, id, repo, stage, resumeDependency string, operatorRework bool, sync *baseSync) (*commandPrompt, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	payload := promptPayload{Version: 1, Repo: repo, Stage: stage, Branch: d.branchPrefix + id, Comments: []promptComment{}}
-	if err := d.kaneo(ctx, "/task/"+url.PathEscape(id), &payload.Task); err != nil {
+	var task struct {
+		promptTask
+		WorkspaceID string `json:"workspaceId"`
+	}
+	if err := d.kaneo(ctx, "/task/"+url.PathEscape(id), &task); err != nil {
 		return nil, err
 	}
-	if payload.Task.ID != id || payload.Task.Project != d.project {
+	if task.ID != id || task.Project != d.project {
 		return nil, errCardChanged
 	}
+	payload := promptPayload{Version: 1, Task: task.promptTask, Repo: repo, Stage: stage, Branch: d.branchPrefix + id, Comments: []promptComment{}}
 	var activities []promptComment
 	if err := d.kaneo(ctx, "/activity/"+url.PathEscape(id), &activities); err != nil {
 		return nil, err
@@ -200,11 +204,11 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 				if sibling == id {
 					continue
 				}
-				task, err := d.workflowTask(ctx, sibling)
+				siblingTask, err := d.workflowTask(ctx, sibling)
 				if err != nil {
 					return nil, err
 				}
-				payload.Siblings = append(payload.Siblings, protocol.RelatedTask{ID: sibling, Number: task.Number, Title: task.Title})
+				payload.Siblings = append(payload.Siblings, protocol.RelatedTask{ID: sibling, Number: siblingTask.Number, Title: siblingTask.Title})
 			}
 		}
 	}
@@ -218,12 +222,20 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		instructions += "\nEnsure the existing task branch contains the frozen default-branch commit " + payload.RequiredBase + " before pushing. Merge it if necessary, resolve conflicts, preserve the existing PR and run the ticket checks on the result."
 	}
 	templateHash := digest(instructions + payload.DependencyInstructions + payload.BlockedReviewInstructions)
+	boardURL := envOr("KANEO_WEB_URL", "https://kaneo.home.chrisscotmartin.com")
+	// The short /dashboard/task/ route cannot resolve a raw task ID.
+	// Keep a plain reference if Kaneo omits the workspace.
+	taskRef := id
+	if task.WorkspaceID != "" {
+		taskRef = fmt.Sprintf("%s/dashboard/workspace/%s/project/%s/task/%s",
+			strings.TrimRight(boardURL, "/"), url.PathEscape(task.WorkspaceID), url.PathEscape(task.Project), url.PathEscape(id))
+	}
 	// Only shared and reviewer assignment templates are substituted. The worker
 	// appends ticket/comment text as JSON data, without template processing.
 	snapshot := strings.NewReplacer(
 		"{{task}}", id, "{{repo}}", repo, "{{branch}}", payload.Branch,
 		"{{head_sha}}", payload.HeadSHA, "{{base_sha}}", payload.BaseSHA, "{{pr}}", fmt.Sprint(payload.PR),
-		"{{board_url}}", envOr("KANEO_WEB_URL", "https://kaneo.home.chrisscotmartin.com"),
+		"{{board_url}}", boardURL, "{{task_ref}}", taskRef,
 	)
 	payload.Instructions = snapshot.Replace(instructions)
 	if mode == "review" {

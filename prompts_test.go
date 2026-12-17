@@ -55,6 +55,7 @@ func TestPromptSnapshotSurvivesChangesAndRejectsStaleStart(t *testing.T) {
 }
 
 func TestDispatcherSelectsAuthorModeAndBoundsSnapshots(t *testing.T) {
+	t.Setenv("KANEO_WEB_URL", "https://kaneo.example/boards/")
 	for _, tc := range []struct {
 		name, state, mode string
 		reworks           int
@@ -66,6 +67,7 @@ func TestDispatcherSelectsAuthorModeAndBoundsSnapshots(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			f.stale("to-do")
+			f.kaneo.tasks["t1"]["workspaceId"] = "ws1"
 			if tc.state != "" {
 				pr := openPR("abc")[0]
 				pr["state"] = tc.state
@@ -77,6 +79,12 @@ func TestDispatcherSelectsAuthorModeAndBoundsSnapshots(t *testing.T) {
 			command := commandFor(t, f, "to-do")
 			if command.Prompt.Template != tc.mode {
 				t.Fatalf("mode=%s want %s", command.Prompt.Template, tc.mode)
+			}
+			if tc.mode == "author" || tc.mode == "resume" {
+				const link = "Kaneo: https://kaneo.example/boards/dashboard/workspace/ws1/project/proj/task/t1"
+				if !strings.Contains(reviewPayload(t, command.Prompt).Instructions, link+"\n") {
+					t.Errorf("missing PR task link %q", link)
+				}
 			}
 		})
 	}
