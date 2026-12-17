@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -70,7 +69,7 @@ func (d *projectDispatcher) assignBranch(ctx context.Context, repo, id string, n
 		return branch, err
 	}
 	legacy := d.branchPrefix + id
-	established, err := d.branchKnown(ctx, repo, legacy)
+	established, err := d.branchEstablished(ctx, repo, legacy)
 	if err != nil {
 		return "", err
 	}
@@ -91,8 +90,8 @@ func (d *projectDispatcher) assignBranch(ctx context.Context, repo, id string, n
 	return d.recordBranch(ctx, id, branch)
 }
 
-// branchKnown is whether GitHub holds branch or any PR from it.
-func (d *dispatcher) branchKnown(ctx context.Context, repo, branch string) (bool, error) {
+// branchEstablished is whether GitHub holds branch or any PR from it.
+func (d *dispatcher) branchEstablished(ctx context.Context, repo, branch string) (bool, error) {
 	sha, err := d.branchSHA(ctx, repo, branch)
 	if err != nil || sha != "" {
 		return sha != "", err
@@ -100,10 +99,6 @@ func (d *dispatcher) branchKnown(ctx context.Context, repo, branch string) (bool
 	pr, err := d.pullRequestOn(ctx, repo, branch)
 	return pr != nil, err
 }
-
-// errBranchRecorded is recordBranch's own signal to stop the update without
-// writing; it never reaches a caller.
-var errBranchRecorded = errors.New("branch already recorded")
 
 // recordBranch records branch for id unless a record already exists, and
 // returns whichever name is recorded afterwards: of two replicas issuing
@@ -115,15 +110,12 @@ func (d *dispatcher) recordBranch(ctx context.Context, id, branch string) (strin
 		if err != nil {
 			return stateWrite{}, err
 		}
-		if existing != "" {
-			recorded = existing
-			return stateWrite{}, errBranchRecorded
+		if existing == "" {
+			return stateWrite{id, branch}, nil
 		}
-		return stateWrite{id, branch}, nil
+		recorded = existing
+		return stateWrite{}, nil
 	})
-	if errors.Is(err, errBranchRecorded) {
-		err = nil
-	}
 	if err != nil {
 		return "", err
 	}

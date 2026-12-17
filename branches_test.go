@@ -24,7 +24,7 @@ func TestNewTaskBranchNamesTheTicketAndSurvivesTitleEdits(t *testing.T) {
 	f.readableTask("to-do")
 	author := commandFor(t, f, "to-do")
 	if got := reviewPayload(t, author.Prompt).Branch; got != readableBranch {
-		t.Fatalf("branch = %q, want %q", got, readableBranch)
+		t.Fatalf("author payload branch = %q, want %q", got, readableBranch)
 	}
 	lookedUp := false
 	for _, call := range f.github.calls() {
@@ -73,11 +73,16 @@ func TestFirstBranchRecordWinsTheRace(t *testing.T) {
 // first command after the upgrade must resume it there, whatever GitHub still
 // holds of it, and record that name so nothing later renames it.
 func TestLegacyTaskBranchIsResumedNotRenamed(t *testing.T) {
-	for _, tc := range []struct{ name, prState, ref, mode string }{
-		{"open PR", "open", "abc", "resume"},
-		{"closed PR, branch kept", "closed", "abc", "resume"},
-		{"closed PR, branch deleted", "closed", "", "author"},
-		{"pushed commits, no PR", "", "abc", "resume"},
+	for _, tc := range []struct {
+		name    string
+		prState string // "" for no PR
+		ref     string // the legacy branch head; "" for a deleted branch
+		mode    string
+	}{
+		{name: "open PR", prState: "open", ref: "abc", mode: "resume"},
+		{name: "closed PR, branch kept", prState: "closed", ref: "abc", mode: "resume"},
+		{name: "closed PR, branch deleted", prState: "closed", mode: "author"},
+		{name: "pushed commits, no PR", ref: "abc", mode: "resume"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
@@ -116,26 +121,30 @@ func TestMergedRecordedBranchCompletesTheCard(t *testing.T) {
 }
 
 func TestBranchSlugIsShortAndGitSafe(t *testing.T) {
-	_, gitErr := exec.LookPath("git")
-	if gitErr != nil {
-		t.Log("git not found; slugs are not checked with git check-ref-format")
-	}
-	for title, want := range map[string]string{
+	slugs := map[string]string{
 		"Use readable branch names: durable refs!": "use-readable-branch-names-durable-refs",
 		"  --Fix (the) Thing--  ":                  "fix-the-thing",
 		"Ünïcödé only ✓":                           "n-c-d-only",
 		"!!!":                                      "",
 		"a-very-long-title-that-keeps-going-past-the-limit-of-forty": "a-very-long-title-that-keeps-going-past",
 		"supercalifragilisticexpialidociousandthensomemoreletters":   "supercalifragilisticexpialidociousandthe",
-	} {
+	}
+	for title, want := range slugs {
 		if got := branchSlug(title); got != want {
 			t.Errorf("branchSlug(%q) = %q, want %q", title, got, want)
 		}
-		if gitErr != nil || want == "" {
-			continue
-		}
-		if out, err := exec.Command("git", "check-ref-format", "--branch", "fix/CLA-32-"+want).CombinedOutput(); err != nil {
-			t.Errorf("fix/CLA-32-%s is not a valid branch: %v %s", want, err, out)
-		}
 	}
+	t.Run("git check-ref-format", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git not found")
+		}
+		for _, slug := range slugs {
+			if slug == "" {
+				continue
+			}
+			if out, err := exec.Command("git", "check-ref-format", "--branch", "fix/CLA-32-"+slug).CombinedOutput(); err != nil {
+				t.Errorf("fix/CLA-32-%s is not a valid branch: %v %s", slug, err, out)
+			}
+		}
+	})
 }

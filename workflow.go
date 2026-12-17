@@ -483,7 +483,9 @@ type stateWrite struct {
 
 // updateStateMap applies one key change, decided from a fresh read of the
 // named map, retrying the read and the decision when another writer got
-// there first. An error from decide ends the update with nothing written.
+// there first. An error from decide ends the update with nothing written;
+// a zero stateWrite ends it the same way, as a decision that the map is
+// already as it should be.
 func updateStateMap(ctx context.Context, maps typedcorev1.ConfigMapInterface, name string, decide func(*corev1.ConfigMap) (stateWrite, error)) error {
 	lostRace := func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }
 	return retry.OnError(retry.DefaultBackoff, lostRace, func() error {
@@ -492,7 +494,7 @@ func updateStateMap(ctx context.Context, maps typedcorev1.ConfigMapInterface, na
 			return err
 		}
 		write, err := decide(cm)
-		if err != nil {
+		if err != nil || write.key == "" {
 			return err
 		}
 		return saveState(ctx, maps, cm, write.key, write.value)

@@ -233,22 +233,20 @@ preserved for the lifetime of the pod.
 ## Task branches
 
 Every task works on exactly one branch, and the dispatcher is the only thing
-that names it. The name is decided while the first command for a task is
-being snapshotted, before the command is reserved, and recorded under the
-raw task ID in the runtime `kaneo-branches` ConfigMap. A command that fails
-to issue after that point leaves the record for its retry. Every later read uses that record: the frozen prompt of each
+that names it. The name is decided when the first command for a task is
+issued and recorded under the raw task ID in the runtime `kaneo-branches`
+ConfigMap. Every later read uses that record: the frozen prompt of each
 command, the PR lookup behind completion and dependency gates, merge
 authorization, revert evidence and operator changes. Editing the title or
 the project key afterwards changes nothing.
 
-A new task is named `fix/<project key>-<number>` plus an optional slug of its
-title at assignment time, for example `fix/CLA-32-use-readable-branch-names`.
-The key and number are what Kaneo shows as the ticket ID and resolves at
-`/task/by-ticket-id/`. The slug is the title as lowercase ASCII words joined
-by hyphens, at most 40 characters, cut at the last word boundary within
-that limit, or at the limit itself when the first word is longer than it. A task Kaneo
-cannot number, or whose project key cannot name a Git ref, keeps the legacy
-name `fix/<task-id>`. `KANEO_BRANCH_PREFIX` sets the `fix/` prefix.
+A new task is named `fix/<project key>-<number>`, the ticket ID Kaneo shows
+and resolves at `/task/by-ticket-id/`, plus a short slug of its title at
+assignment time, for example `fix/CLA-32-use-readable-branch-names`. The
+exact slug rules and the record's semantics live with the code in
+`branches.go`. A task Kaneo cannot number, or whose project key cannot name
+a Git ref, keeps the legacy name `fix/<task-id>`. `KANEO_BRANCH_PREFIX` sets
+the `fix/` prefix.
 
 Tasks worked before branches were recorded live on `fix/<task-id>`. A task
 without a record reads as that name, so a merged legacy PR still completes
