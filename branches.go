@@ -66,7 +66,7 @@ func (d *dispatcher) taskBranch(ctx context.Context, id string) (string, error) 
 // not unique over time (a project key can be changed or reused, and a new
 // project numbers from 1 again), so a readable name GitHub already holds is
 // someone else's work; the task then keeps the legacy name, which only it
-// can own and which the probe above has just found free.
+// can own.
 func (d *projectDispatcher) assignBranch(ctx context.Context, repo, id string, number int, title string) (string, error) {
 	branch, err := d.recordedBranch(ctx, id)
 	if err != nil || branch != "" {
@@ -113,19 +113,29 @@ func (d *dispatcher) branchEstablished(ctx context.Context, repo, branch string)
 
 // recordBranch records branch for id unless a record already exists, and
 // returns whichever name is recorded afterwards: of two replicas issuing
-// the first command at once, the second reads the first's choice.
+// the first command at once, the second reads the first's choice. A name
+// already recorded for another task, which may have no commits on GitHub
+// yet, is that task's, so id is recorded under its legacy name instead.
 func (d *dispatcher) recordBranch(ctx context.Context, id, branch string) (string, error) {
-	recorded := branch
+	var recorded string
 	err := updateStateMap(ctx, d.stateMaps, branchMap, func(cm *corev1.ConfigMap) (stateWrite, error) {
 		existing, err := readBranch(cm, id)
+		if err != nil || existing != "" {
+			recorded = existing
+			return stateWrite{}, err
+		}
+		recorded = branch
+		raw, err := json.Marshal(branch)
 		if err != nil {
 			return stateWrite{}, err
 		}
-		if existing == "" {
-			return stateWrite{id, branch}, nil
+		for _, other := range cm.Data {
+			if other == string(raw) {
+				recorded = d.branchPrefix + id
+				break
+			}
 		}
-		recorded = existing
-		return stateWrite{}, nil
+		return stateWrite{id, recorded}, nil
 	})
 	if err != nil {
 		return "", err

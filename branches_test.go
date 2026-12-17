@@ -164,18 +164,25 @@ func TestReadableNameTakenByAnotherTaskFallsBackToTheTaskID(t *testing.T) {
 		return []map[string]any{pr}
 	}
 	for _, tc := range []struct {
-		name string
-		prs  []map[string]any
-		ref  string
+		name     string
+		prs      []map[string]any
+		ref      string
+		recorded bool // recorded for another task that has pushed nothing yet
 	}{
 		{name: "merged PR", prs: foreign("closed", "2026-01-01T00:00:00Z")},
 		{name: "open PR", prs: foreign("open", ""), ref: "foreign-sha"},
 		{name: "branch, no PR", ref: "foreign-sha"},
+		{name: "recorded, nothing pushed", recorded: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)
 			f.readableTask("to-do")
 			f.kaneo.tasks["t1"]["title"] = "Fix tests"
+			if tc.recorded {
+				if _, err := f.d.recordBranch(t.Context(), "t0", taken); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.prs != nil {
 				f.github.prs["TestOwner:"+taken] = tc.prs
 			}

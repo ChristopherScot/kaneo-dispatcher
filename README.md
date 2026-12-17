@@ -245,10 +245,9 @@ and resolves at `/task/by-ticket-id/`, plus a short slug of its title at
 assignment time, for example `fix/CLA-32-use-readable-branch-names`. The
 exact slug rules and the record's semantics live with the code in
 `branches.go`. A task Kaneo cannot number, or whose project key cannot name
-a Git ref, keeps the legacy name `fix/<task-id>`. A ticket ID is not unique
-over time, because project keys can be changed or reused, so a readable
-name that already has a branch or PR on GitHub belongs to other work. A new
-task given such a name takes `fix/<task-id>` instead. `KANEO_BRANCH_PREFIX` sets
+a Git ref, keeps the legacy name `fix/<task-id>`. So does a new task whose
+readable name already has a branch or PR on GitHub or is recorded for
+another task. `KANEO_BRANCH_PREFIX` sets
 the `fix/` prefix.
 
 Tasks worked before branches were recorded live on `fix/<task-id>`. A task
