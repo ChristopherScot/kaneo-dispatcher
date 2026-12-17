@@ -55,7 +55,13 @@ func (d *dispatcher) taskBranch(ctx context.Context, id string) (string, error) 
 	if err != nil || branch != "" {
 		return branch, err
 	}
-	return d.branchPrefix + id, nil
+	return d.legacyBranch(id), nil
+}
+
+// legacyBranch is fix/<task-id>: the name every task had before branches
+// were recorded, and the one name no other task can hold.
+func (d *dispatcher) legacyBranch(id string) string {
+	return d.branchPrefix + id
 }
 
 // assignBranch is the branch the next command for a task works on. The
@@ -72,7 +78,7 @@ func (d *projectDispatcher) assignBranch(ctx context.Context, repo, id string, n
 	if err != nil || branch != "" {
 		return branch, err
 	}
-	legacy := d.branchPrefix + id
+	legacy := d.legacyBranch(id)
 	established, err := d.branchEstablished(ctx, repo, legacy)
 	if err != nil {
 		return "", err
@@ -125,9 +131,11 @@ func (d *dispatcher) recordBranch(ctx context.Context, id, branch string) (strin
 			return stateWrite{}, err
 		}
 		recorded = branch
+		// An unreadable record for another task fails that task's own
+		// reads; it is skipped here rather than blocking every new task.
 		for key := range cm.Data {
 			if other, err := readBranch(cm, key); err == nil && other == branch {
-				recorded = d.branchPrefix + id
+				recorded = d.legacyBranch(id)
 				break
 			}
 		}
