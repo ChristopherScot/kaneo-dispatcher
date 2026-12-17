@@ -81,12 +81,9 @@ func (flow dispatchFlow) snapshotPrompt(ctx context.Context, d *projectDispatche
 		return nil, fmt.Errorf("repository has no default branch")
 	}
 	payload.Base = repository.DefaultBranch
-	payload.BaseSHA, err = d.branchSHA(ctx, repo, payload.Base)
+	payload.BaseSHA, err = d.baseSHA(ctx, repo, payload.Base)
 	if err != nil {
 		return nil, err
-	}
-	if payload.BaseSHA == "" {
-		return nil, fmt.Errorf("repository %s has no %s branch", repo, payload.Base)
 	}
 	payload.BranchSHA, err = d.branchSHA(ctx, repo, payload.Branch)
 	if err != nil {
@@ -284,6 +281,16 @@ func (d *dispatcher) branchSHA(ctx context.Context, repo, ref string) (string, e
 	return reference.Object.SHA, nil
 }
 
+// baseSHA is branchSHA for a branch work is measured against, which a
+// repository cannot be without.
+func (d *dispatcher) baseSHA(ctx context.Context, repo, base string) (string, error) {
+	sha, err := d.branchSHA(ctx, repo, base)
+	if err == nil && sha == "" {
+		err = fmt.Errorf("repository %s has no %s branch", repo, base)
+	}
+	return sha, err
+}
+
 // A fetch does not start work or change the command. The worker saves the
 // exact payload locally before asking the existing endpoint to start it.
 func (d *dispatcher) workerPrompt(w http.ResponseWriter, r *http.Request) {
@@ -340,7 +347,7 @@ func (d *dispatcher) validatePromptStart(ctx context.Context, command *workerCom
 	if err := json.Unmarshal([]byte(command.Prompt.Payload), &payload); err != nil {
 		return err
 	}
-	base, err := d.branchSHA(ctx, command.Repo, payload.Base)
+	base, err := d.baseSHA(ctx, command.Repo, payload.Base)
 	if err != nil {
 		return err
 	}
@@ -351,7 +358,7 @@ func (d *dispatcher) validatePromptStart(ctx context.Context, command *workerCom
 	if branch != payload.BranchSHA {
 		return blocked("prompt's repository revision changed; await a replacement command")
 	}
-	pr, err := d.taskPullRequest(ctx, command.Repo, payload.Task.ID)
+	pr, err := d.pullRequestOn(ctx, command.Repo, payload.Branch)
 	if err != nil {
 		return err
 	}

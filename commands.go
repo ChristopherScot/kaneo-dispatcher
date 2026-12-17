@@ -888,12 +888,9 @@ func (d *dispatcher) authorizeGitHub(ctx context.Context, cm *corev1.ConfigMap, 
 		}
 		return d.saveCommandRecord(ctx, cm, revertedPrefix+report.Task, pr.Number, report.Task)
 	}
-	base, err := d.branchSHA(ctx, command.Repo, repository.DefaultBranch)
+	base, err := d.baseSHA(ctx, command.Repo, repository.DefaultBranch)
 	if err != nil {
 		return err
-	}
-	if base == "" {
-		return fmt.Errorf("repository %s has no %s branch", command.Repo, repository.DefaultBranch)
 	}
 	if err := d.checkBase(ctx, command.Repo, pr.Number, base, report.SHA); err != nil {
 		return err

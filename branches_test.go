@@ -44,6 +44,29 @@ func TestNewTaskBranchNamesTheTicketAndSurvivesTitleEdits(t *testing.T) {
 	if p := reviewPayload(t, test.Prompt); p.Branch != readableBranch || p.PR != 1 {
 		t.Fatalf("test command on %q with PR %d, want the recorded %s and its PR", p.Branch, p.PR, readableBranch)
 	}
+	// A fresh worker starts from the payload alone; the dispatcher checks it
+	// against the same branch.
+	if code := reportTo(t, f, test, "test-started"); code != 200 {
+		t.Fatalf("test start on the recorded branch refused: %d; %s", code, f.log.String())
+	}
+}
+
+// Two replicas snapshotting the first command at once must hand out one
+// name: the loser of the write reads the winner's record.
+func TestFirstBranchRecordWinsTheRace(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.d.recordBranch(t.Context(), "other", "fix/other"); err != nil { // the map exists, so records update it
+		t.Fatal(err)
+	}
+	other := &dispatcher{stateMaps: f.d.stateMaps}
+	f.d.stateMaps = &racingMaps{ConfigMapInterface: f.d.stateMaps, name: branchMap, other: func() {
+		if _, err := other.recordBranch(t.Context(), "t1", "fix/CLA-32-theirs"); err != nil {
+			t.Errorf("other replica's recordBranch error = %v", err)
+		}
+	}}
+	if got, err := f.d.recordBranch(t.Context(), "t1", "fix/CLA-32-ours"); err != nil || got != "fix/CLA-32-theirs" {
+		t.Errorf("recordBranch after a conflicting record = %q, %v; want the first record", got, err)
+	}
 }
 
 // Work that began before branches were recorded lives on fix/<task-id>. The
@@ -53,7 +76,7 @@ func TestLegacyTaskBranchIsResumedNotRenamed(t *testing.T) {
 	for _, tc := range []struct{ name, prState, ref, mode string }{
 		{"open PR", "open", "abc", "resume"},
 		{"closed PR, branch kept", "closed", "abc", "resume"},
-		{"merged PR, branch deleted", "closed", "", "author"},
+		{"closed PR, branch deleted", "closed", "", "author"},
 		{"pushed commits, no PR", "", "abc", "resume"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

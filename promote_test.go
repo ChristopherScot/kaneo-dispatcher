@@ -399,16 +399,17 @@ func TestPromoteHoldsWhenTheChosenCardMovesDuringTheProbe(t *testing.T) {
 	f.wantColumns(map[string]string{"c": "done"})
 }
 
-// racingMaps lets another replica write the promotion map just before this
+// racingMaps lets another replica write the named map just before this
 // one's first update of it.
 type racingMaps struct {
 	typedcorev1.ConfigMapInterface
 	once  sync.Once
+	name  string
 	other func()
 }
 
 func (r *racingMaps) Update(ctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
-	if cm.Name == promotionMap {
+	if cm.Name == r.name {
 		r.once.Do(r.other)
 	}
 	return r.ConfigMapInterface.Update(ctx, cm, opts)
@@ -421,7 +422,7 @@ func TestClaimPromotionRereadsAfterAConflictingClaim(t *testing.T) {
 	}
 	today := f.d.today()
 	other := &dispatcher{stateMaps: f.d.stateMaps, now: f.d.now}
-	f.d.stateMaps = &racingMaps{ConfigMapInterface: f.d.stateMaps, other: func() {
+	f.d.stateMaps = &racingMaps{ConfigMapInterface: f.d.stateMaps, name: promotionMap, other: func() {
 		if err := other.claimPromotion(t.Context(), today, "theirs"); err != nil {
 			t.Errorf("other replica's claimPromotion(%s) error = %v", today, err)
 		}

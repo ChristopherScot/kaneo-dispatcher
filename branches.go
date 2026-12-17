@@ -15,11 +15,12 @@ import (
 )
 
 // branchMap records one branch name per raw task ID. It is written once,
-// when the first command for a task is issued, and never changed: the frozen
-// prompts, the PR lookups and every later command read the same name, so an
-// edited title or project key cannot move the work to a second branch. It is
-// its own ConfigMap because every dispatcher version reads the command store
-// as commands (see promotionMap).
+// while the first command for a task is being snapshotted, and never
+// changed: the frozen prompts, the PR lookups and every later command read
+// the same name, so an edited title or project key cannot move the work to
+// a second branch. A command that fails to issue after the snapshot leaves
+// the record for its retry. It is its own ConfigMap because every
+// dispatcher version reads the command store as commands (see promotionMap).
 const branchMap = "kaneo-branches"
 
 // readBranch is the recorded branch for id, or "" if none is recorded.
@@ -100,28 +101,33 @@ func (d *dispatcher) branchKnown(ctx context.Context, repo, branch string) (bool
 	return pr != nil, err
 }
 
+// errBranchRecorded is recordBranch's own signal to stop the update without
+// writing; it never reaches a caller.
 var errBranchRecorded = errors.New("branch already recorded")
 
 // recordBranch records branch for id unless a record already exists, and
 // returns whichever name is recorded afterwards: of two replicas issuing
 // the first command at once, the second reads the first's choice.
 func (d *dispatcher) recordBranch(ctx context.Context, id, branch string) (string, error) {
-	recorded := ""
+	recorded := branch
 	err := updateStateMap(ctx, d.stateMaps, branchMap, func(cm *corev1.ConfigMap) (stateWrite, error) {
-		var err error
-		if recorded, err = readBranch(cm, id); err != nil {
+		existing, err := readBranch(cm, id)
+		if err != nil {
 			return stateWrite{}, err
 		}
-		if recorded != "" {
+		if existing != "" {
+			recorded = existing
 			return stateWrite{}, errBranchRecorded
 		}
-		recorded = branch
 		return stateWrite{id, branch}, nil
 	})
 	if errors.Is(err, errBranchRecorded) {
 		err = nil
 	}
-	return recorded, err
+	if err != nil {
+		return "", err
+	}
+	return recorded, nil
 }
 
 // projectKey is the shape of a project key that can name a branch. Kaneo
@@ -158,7 +164,7 @@ func (d *projectDispatcher) ticketID(ctx context.Context, number int) (string, e
 // Everything it emits passes git check-ref-format.
 func branchSlug(title string) string {
 	const slugLimit = 40
-	var b []byte
+	b := make([]byte, 0, len(title))
 	for _, r := range strings.ToLower(title) {
 		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
 			b = append(b, byte(r))
