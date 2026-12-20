@@ -257,24 +257,46 @@ func TestStartNoteLinksTheCommandLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var panes map[string]struct {
+	type pane struct {
 		Datasource string
 		Queries    []struct{ Expr string }
 		Range      struct{ From, To string }
 	}
+	var panes map[string]pane
 	if err := json.Unmarshal([]byte(link.Query().Get("panes")), &panes); err != nil {
 		t.Fatalf("panes %q: %v", link.Query().Get("panes"), err)
 	}
-	pane := panes["a"]
-	wantExpr := `{kaneo_backend="job", kaneo_stage="author"} | kaneo_command="` + command.ID + `"`
-	if pane.Datasource != "loki-uid" || len(pane.Queries) != 1 || pane.Queries[0].Expr != wantExpr {
-		t.Errorf("pane = %+v, want datasource loki-uid and query %s", pane, wantExpr)
-	}
-	if pane.Range.From != strconv.FormatInt(command.IssuedAt.UnixMilli(), 10) || pane.Range.To != "now" {
-		t.Errorf("range = %+v, want from the command's issue to now", pane.Range)
+	want := pane{Datasource: "loki-uid", Queries: []struct{ Expr string }{{`{kaneo_backend="job", kaneo_stage="author"} | kaneo_command="` + command.ID + `"`}}}
+	want.Range.From, want.Range.To = strconv.FormatInt(command.IssuedAt.UnixMilli(), 10), "now"
+	if diff := cmp.Diff(map[string]pane{"a": want}, panes); diff != "" {
+		t.Errorf("Explore panes mismatch (-want +got):\n%s", diff)
 	}
 	if link.Query().Get("schemaVersion") != "1" || link.Query().Get("orgId") != "1" {
 		t.Errorf("query = %v, want Explore's schemaVersion and orgId", link.Query())
+	}
+}
+
+// An operator change's start note keeps its revision and checks, and the
+// log link follows it on the same comment; without a Grafana there is no
+// link, and a plain start then has nothing to post.
+func TestStartNoteKeepsOperatorChangeChecks(t *testing.T) {
+	d := &dispatcher{}
+	plain := &workerCommand{ID: "CMD", Stage: "test", IssuedAt: time.UnixMilli(1700000000000).UTC()}
+	if note, err := d.startNote(plain); err != nil || note != "" {
+		t.Errorf("startNote(plain, unconfigured) = %q, %v; want nothing", note, err)
+	}
+	change := *plain
+	change.Change = &operatorChange{changeRequest: changeRequest{Repo: "o/r", PR: 7}}
+	change.Prompt = &commandPrompt{Payload: `{"headSHA":"abc"}`}
+	note, err := d.startNote(&change)
+	if err != nil || note != "Operator change test started (command CMD). Revision abc. Checks: https://github.com/o/r/pull/7/checks?sha=abc" {
+		t.Errorf("startNote(change, unconfigured) = %q, %v", note, err)
+	}
+	d.workerLogs = lokiExplore{grafanaURL: "https://grafana.example", datasource: "loki-uid"}
+	note, err = d.startNote(&change)
+	headline, link, found := strings.Cut(note, " Logs: ")
+	if err != nil || !found || headline != "Operator change test started (command CMD). Revision abc. Checks: https://github.com/o/r/pull/7/checks?sha=abc" || link != d.workerLogs.commandURL(&change) {
+		t.Errorf("startNote(change, configured) = %q, %v; want the checks headline then the log link", note, err)
 	}
 }
 

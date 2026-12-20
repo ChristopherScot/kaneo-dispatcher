@@ -27,8 +27,9 @@ const (
 	taskImageCache = "claude-task-image-cache"
 
 	// The labels a worker pod carries for the log collector, which
-	// mirrors each kaneo/<name> into Loki as kaneo_<name> (lokiLabel).
-	// The template sets the backend; render fills the other three.
+	// mirrors each kaneo/<name> into Loki as kaneo_<name> (lokiLabel):
+	// backend and stage as stream labels, task and command as structured
+	// metadata. The template sets the backend; render fills the other three.
 	backendLabel = "kaneo/backend"
 	stageLabel   = "kaneo/stage"
 	taskLabel    = "kaneo/task"
@@ -125,6 +126,9 @@ func parseWorkerJob() (*batchv1.Job, error) {
 	if job.Labels == nil || job.Spec.Template.Labels == nil {
 		return nil, fmt.Errorf("worker Job template lacks labels on the Job or its pod; the log collector selects by them")
 	}
+	if got := job.Spec.Template.Labels[backendLabel]; got != jobBackend {
+		return nil, fmt.Errorf("worker Job template labels the pod %s=%q, want %q; the log link selects by it", backendLabel, got, jobBackend)
+	}
 	return &job, nil
 }
 
@@ -180,8 +184,7 @@ func (l lokiExplore) commandURL(command *workerCommand) string {
 	if l.grafanaURL == "" {
 		return ""
 	}
-	// Backend and stage are stream labels; the collector keeps command as
-	// structured metadata, which LogQL filters after the selector.
+	// Stream labels select; the structured-metadata command filters after.
 	expr := fmt.Sprintf(`{%s=%q, %s=%q} | %s=%q`, lokiLabel(backendLabel), jobBackend, lokiLabel(stageLabel), command.Stage, lokiLabel(commandLabel), command.ID)
 	// Explore's URL state, as Grafana's own share links encode it.
 	panes, err := json.Marshal(map[string]any{"a": map[string]any{
