@@ -32,6 +32,13 @@ env:
     # Daily backlog promotion needs more than this share of both the work
     # account's five-hour and seven-day windows left.
     AUTOPROMOTE_MIN_REMAINING: "0.5"
+    # Where a worker's log lines can be watched: each stage start posts a
+    # Grafana Explore link to the card, querying this Loki datasource by
+    # the command's labels. The UID is the loki-local GrafanaDatasource
+    # in monitoring, which the operator derives from the object's own UID.
+    # Set both or neither.
+    GRAFANA_URL: https://grafana.home.chrisscotmartin.com
+    LOKI_DATASOURCE: b1008f9c-97cb-4e79-8af2-a46767f871ba
     # In-cluster Service, not the ingress: cluster DNS does not resolve
     # *.home.chrisscotmartin.com. The webhook payload carries no labels,
     # so the repo: label is read back from this API.

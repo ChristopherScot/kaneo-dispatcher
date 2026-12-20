@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -214,6 +217,81 @@ func TestJobFromEitherEntryPath(t *testing.T) {
 				t.Fatalf("start from the Job: %d", got)
 			}
 		})
+	}
+}
+
+// A started command posts one comment with a Grafana Explore link that
+// selects the command's lines by the labels its Job carries, so the run
+// can be watched from the card.
+func TestStartNoteLinksTheCommandLogs(t *testing.T) {
+	f := newFixture(t)
+	var err error
+	if f.d.workerLogs, err = newLokiExplore("https://grafana.example/", "loki-uid"); err != nil {
+		t.Fatal(err)
+	}
+	f.stale(authorColumn)
+	f.reconcile(false)
+	command, err := f.d.lastCommand(t.Context(), "t1")
+	if err != nil || command == nil {
+		t.Fatalf("command = %+v, %v", command, err)
+	}
+	if got := reportTo(t, f, command, "author-started"); got != 200 {
+		t.Fatalf("start: %d", got)
+	}
+	// The fixture seeds one empty comment; the start report's is the
+	// one the stub recorded as posted.
+	var notes []string
+	for _, a := range f.kaneo.activity["t1"] {
+		if a["type"] == "comment" && a["content"] != "" {
+			notes = append(notes, a["content"])
+		}
+	}
+	if len(notes) != 1 || len(f.kaneo.artifacts) != 1 {
+		t.Fatalf("comments after the start report = %q (%d posted), want one", notes, len(f.kaneo.artifacts))
+	}
+	prefix := "Worker author started (command " + command.ID + "). Logs: https://grafana.example/explore?"
+	if !strings.HasPrefix(notes[0], prefix) {
+		t.Fatalf("note = %q, want prefix %q", notes[0], prefix)
+	}
+	link, err := url.Parse(strings.TrimPrefix(notes[0], "Worker author started (command "+command.ID+"). Logs: "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var panes map[string]struct {
+		Datasource string
+		Queries    []struct{ Expr string }
+		Range      struct{ From, To string }
+	}
+	if err := json.Unmarshal([]byte(link.Query().Get("panes")), &panes); err != nil {
+		t.Fatalf("panes %q: %v", link.Query().Get("panes"), err)
+	}
+	pane := panes["a"]
+	wantExpr := `{kaneo_backend="job", kaneo_stage="author"} | kaneo_command="` + command.ID + `"`
+	if pane.Datasource != "loki-uid" || len(pane.Queries) != 1 || pane.Queries[0].Expr != wantExpr {
+		t.Errorf("pane = %+v, want datasource loki-uid and query %s", pane, wantExpr)
+	}
+	if pane.Range.From != strconv.FormatInt(command.IssuedAt.UnixMilli(), 10) || pane.Range.To != "now" {
+		t.Errorf("range = %+v, want from the command's issue to now", pane.Range)
+	}
+	if link.Query().Get("schemaVersion") != "1" || link.Query().Get("orgId") != "1" {
+		t.Errorf("query = %v, want Explore's schemaVersion and orgId", link.Query())
+	}
+}
+
+// Without a Grafana to link, a plain start posts nothing; one of the two
+// settings without the other is refused rather than posting a broken link.
+func TestWorkerLogsSettingsComeTogether(t *testing.T) {
+	if got, err := newLokiExplore("", ""); got != nil || err != nil {
+		t.Errorf("unset = %+v, %v; want no link and no error", got, err)
+	}
+	for _, pair := range [][2]string{{"https://grafana.example", ""}, {"", "loki-uid"}} {
+		if _, err := newLokiExplore(pair[0], pair[1]); err == nil {
+			t.Errorf("newLokiExplore(%q, %q) accepted half a configuration", pair[0], pair[1])
+		}
+	}
+	var none *lokiExplore
+	if got := none.commandURL(&workerCommand{ID: "X", Stage: "author"}); got != "" {
+		t.Errorf("unconfigured link = %q, want none", got)
 	}
 }
 
