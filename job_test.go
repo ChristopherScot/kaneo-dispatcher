@@ -233,7 +233,7 @@ func TestStartNoteLinksTheCommandLogs(t *testing.T) {
 	f.reconcile(false)
 	command, err := f.d.lastCommand(t.Context(), "t1")
 	if err != nil || command == nil {
-		t.Fatalf("command = %+v, %v", command, err)
+		t.Fatalf("lastCommand(t1) = %+v, %v", command, err)
 	}
 	if got := reportTo(t, f, command, "author-started"); got != 200 {
 		t.Fatalf("reportTo(author-started) = %d, want 200", got)
@@ -255,7 +255,7 @@ func TestStartNoteLinksTheCommandLogs(t *testing.T) {
 	}
 	link, err := url.Parse(rawLink)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("url.Parse(%q): %v", rawLink, err)
 	}
 	type pane struct {
 		Datasource string
@@ -293,10 +293,16 @@ func TestStartNoteKeepsOperatorChangeChecks(t *testing.T) {
 		t.Errorf("startNote(change, unconfigured) = %q, %v", note, err)
 	}
 	d.workerLogs = lokiExplore{grafanaURL: "https://grafana.example", datasource: "loki-uid"}
-	note, err = d.startNote(&change)
-	headline, link, found := strings.Cut(note, " Logs: ")
-	if err != nil || !found || headline != "Operator change test started (command CMD). Revision abc. Checks: https://github.com/o/r/pull/7/checks?sha=abc" || link != d.workerLogs.commandURL(&change) {
-		t.Errorf("startNote(change, configured) = %q, %v; want the checks headline then the log link", note, err)
+	withLink, err := d.startNote(&change)
+	if err != nil {
+		t.Fatalf("startNote(change, configured): %v", err)
+	}
+	headline, link, found := strings.Cut(withLink, " Logs: ")
+	if !found || headline != note {
+		t.Errorf("startNote(change, configured) = %q, want %q followed by the log link", withLink, note)
+	}
+	if want := d.workerLogs.commandURL(&change); link != want {
+		t.Errorf("log link = %q, want %q", link, want)
 	}
 }
 
@@ -307,9 +313,9 @@ func TestWorkerLogsSettingsComeTogether(t *testing.T) {
 	if err != nil || unset != (lokiExplore{}) {
 		t.Errorf("newLokiExplore(\"\", \"\") = %+v, %v; want the zero value and no error", unset, err)
 	}
-	for _, pair := range [][2]string{{"https://grafana.example", ""}, {"", "loki-uid"}} {
-		if _, err := newLokiExplore(pair[0], pair[1]); err == nil {
-			t.Errorf("newLokiExplore(%q, %q) accepted half a configuration", pair[0], pair[1])
+	for _, half := range []struct{ grafanaURL, datasource string }{{grafanaURL: "https://grafana.example"}, {datasource: "loki-uid"}} {
+		if _, err := newLokiExplore(half.grafanaURL, half.datasource); err == nil {
+			t.Errorf("newLokiExplore(%q, %q) accepted half a configuration", half.grafanaURL, half.datasource)
 		}
 	}
 	if got := unset.commandURL(&workerCommand{ID: "X", Stage: "author"}); got != "" {
