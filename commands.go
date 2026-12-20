@@ -598,19 +598,12 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 			}
 			return err
 		}
-		if c := command.Change; c != nil {
-			var p promptPayload
-			if err := json.Unmarshal([]byte(command.Prompt.Payload), &p); err != nil {
-				return err
-			}
-			link := fmt.Sprintf("https://github.com/%s/pull/%d/checks?sha=%s", c.Repo, c.PR, p.HeadSHA)
-			if e := command.Verification; e != nil && e.Evidence != nil {
-				link = e.Evidence.RunURL
-			}
-			if len(c.RunLinks) > 0 {
-				link = strings.Join(command.Change.RunLinks, " ")
-			}
-			if err := d.verificationNote(ctx, report.Task, fmt.Sprintf("Operator change %s started (command %s). Revision %s. Checks: %s", command.Stage, command.ID, p.HeadSHA, link), false); err != nil {
+		note, err := d.startNote(command)
+		if err != nil {
+			return err
+		}
+		if note != "" {
+			if err := d.verificationNote(ctx, report.Task, note, false); err != nil {
 				return err
 			}
 		}
@@ -618,6 +611,34 @@ func (d *projectDispatcher) acceptReportAttempt(ctx context.Context, report work
 	}
 
 	return d.transitionReport(ctx, cm, command, report, action, generation, nil)
+}
+
+// startNote is what the card records when a command's worker starts: an
+// operator change's revision and checks, and where the worker's log lines
+// can be watched. With neither to say, nothing is posted.
+func (d *dispatcher) startNote(command *workerCommand) (string, error) {
+	var parts []string
+	if c := command.Change; c != nil {
+		var p promptPayload
+		if err := json.Unmarshal([]byte(command.Prompt.Payload), &p); err != nil {
+			return "", err
+		}
+		link := fmt.Sprintf("https://github.com/%s/pull/%d/checks?sha=%s", c.Repo, c.PR, p.HeadSHA)
+		if e := command.Verification; e != nil && e.Evidence != nil {
+			link = e.Evidence.RunURL
+		}
+		if len(c.RunLinks) > 0 {
+			link = strings.Join(c.RunLinks, " ")
+		}
+		parts = append(parts, fmt.Sprintf("Operator change %s started (command %s). Revision %s. Checks: %s", command.Stage, command.ID, p.HeadSHA, link))
+	}
+	if logs := d.workerLogs.commandURL(command); logs != "" {
+		if len(parts) == 0 {
+			parts = append(parts, fmt.Sprintf("Worker %s started (command %s).", command.Stage, command.ID))
+		}
+		parts = append(parts, "Logs: "+logs)
+	}
+	return strings.Join(parts, " "), nil
 }
 
 func (d *projectDispatcher) transitionReport(ctx context.Context, cm *corev1.ConfigMap, command *workerCommand, report workerReport, action string, generation uint64, repaired *baseSync) error {

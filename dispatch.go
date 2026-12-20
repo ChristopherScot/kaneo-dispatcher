@@ -55,6 +55,7 @@ type dispatcher struct {
 	unclaimed      time.Duration                  // retry delay when no worker has started
 	jobs           typedbatchv1.JobInterface      // worker Jobs, named after their commands
 	workerImage    imageReader                    // the task image a worker Job runs
+	workerLogs     lokiExplore                    // where a worker's retained log lines can be watched
 	stateMaps      typedcorev1.ConfigMapInterface // the runtime ConfigMaps: workflows, commands, promotion
 	kaneoLimit     kaneoCooldown
 	sweepMu        sync.Mutex // prevent overlapping asynchronous sweeps
@@ -123,6 +124,10 @@ func fromEnv() (*dispatcher, error) {
 	if err != nil {
 		return nil, err
 	}
+	workerLogs, err := newLokiExplore(os.Getenv("GRAFANA_URL"), os.Getenv("LOKI_DATASOURCE"))
+	if err != nil {
+		return nil, err
+	}
 	return &dispatcher{
 		owner:          envOr("NIGHTLY_OWNER", "ChristopherScot"),
 		branchPrefix:   envOr("KANEO_BRANCH_PREFIX", "fix/"),
@@ -140,6 +145,7 @@ func fromEnv() (*dispatcher, error) {
 		stateMaps:    pods.maps,
 		jobs:         pods.jobs,
 		workerImage:  pods.image,
+		workerLogs:   workerLogs,
 		usage:        pods.usage,
 		minRemaining: minRemaining,
 		client:       &http.Client{Timeout: 30 * time.Second},
