@@ -73,13 +73,11 @@ clones one authorized repository, and fetches private references from Garage
 with a read-only key. The home and workspace are disposable. Code, pull
 requests and checkpoints live on GitHub. Loki retains diagnostic logs.
 
-When `GRAFANA_URL` and `LOKI_DATASOURCE` are set, each stage start posts a
+With `GRAFANA_URL` and `LOKI_DATASOURCE` set, each stage start posts a
 comment to the card, `Worker <stage> started (command <id>). Logs: <link>`,
 where the link opens Grafana Explore on that command's lines from the moment
-it was issued. The collector mirrors the Job's `kaneo/stage` and
-`kaneo/command` pod labels into Loki, and the query selects by those, so the
-link works while the pod runs and after it is gone. Set both or neither; one
-without the other fails startup.
+it was issued. The query selects by the pod labels the collector mirrors into
+Loki, so the link works while the pod runs and after it is gone.
 
 Before replacing an unreported attempt, the dispatcher looks up its Job.
 Pending, running and terminating Jobs hold the reservation. For a terminal

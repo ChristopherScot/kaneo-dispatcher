@@ -633,7 +633,7 @@ func (d *dispatcher) startNote(command *workerCommand) (string, error) {
 		parts = append(parts, fmt.Sprintf("Operator change %s started (command %s). Revision %s. Checks: %s", command.Stage, command.ID, p.HeadSHA, link))
 	}
 	if logs := d.workerLogs.commandURL(command); logs != "" {
-		if parts == nil {
+		if len(parts) == 0 {
 			parts = append(parts, fmt.Sprintf("Worker %s started (command %s).", command.Stage, command.ID))
 		}
 		parts = append(parts, "Logs: "+logs)

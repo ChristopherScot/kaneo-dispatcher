@@ -26,6 +26,14 @@ const (
 	// Argo CD pins the worker image on this credential-free Deployment.
 	taskImageCache = "claude-task-image-cache"
 
+	// The labels a worker pod carries for the log collector, which
+	// mirrors each kaneo/<name> into Loki as kaneo_<name> (lokiLabel).
+	// The template sets the backend; render fills the other three.
+	backendLabel = "kaneo/backend"
+	stageLabel   = "kaneo/stage"
+	taskLabel    = "kaneo/task"
+	commandLabel = "kaneo/command"
+
 	// apiTimeout bounds each Job backend call to the API server, as
 	// loadStateMap bounds the ConfigMap reads: the sweep holds its lock
 	// through these, and the detached request context has no deadline.
@@ -133,7 +141,7 @@ func (l jobLaunch) render(command *workerCommand) *batchv1.Job {
 		job.Annotations = map[string]string{}
 	}
 	job.Annotations["kaneo/repo"] = command.Repo
-	for key, value := range map[string]string{"kaneo/stage": command.Stage, "kaneo/task": l.task, "kaneo/command": command.ID} {
+	for key, value := range map[string]string{stageLabel: command.Stage, taskLabel: l.task, commandLabel: command.ID} {
 		job.Labels[key] = value
 		job.Spec.Template.Labels[key] = value
 	}
@@ -143,45 +151,43 @@ func (l jobLaunch) render(command *workerCommand) *batchv1.Job {
 	return job
 }
 
+// lokiLabel is the Loki label the collector mirrors a pod label into.
+func lokiLabel(podLabel string) string {
+	return strings.ReplaceAll(podLabel, "/", "_")
+}
+
 // lokiExplore is the Grafana that can show a worker's log lines: the
-// collector keeps them in Loki, labelled kaneo_stage and kaneo_command
-// from the labels render puts on the pod, so a command's stream can be
-// watched from the card while the pod runs and found after it is gone.
+// collector keeps them in Loki under the pod's labels, so a command's
+// stream can be watched from the card while the pod runs and found after
+// it is gone. The zero value, nothing configured, links nothing.
 type lokiExplore struct {
 	grafanaURL string // the Grafana root URL, without a trailing slash
 	datasource string // UID of its Loki datasource
 }
 
-// newLokiExplore reads the two settings together: a Grafana without its
-// Loki datasource, or the reverse, is a misconfiguration to refuse at
-// startup rather than a link to post broken. Neither set means no link.
-func newLokiExplore(grafanaURL, datasource string) (*lokiExplore, error) {
-	if grafanaURL == "" && datasource == "" {
-		return nil, nil
+// newLokiExplore reads the two settings together: one without the other
+// is refused at startup rather than posted as a broken link.
+func newLokiExplore(grafanaURL, datasource string) (lokiExplore, error) {
+	if (grafanaURL == "") != (datasource == "") {
+		return lokiExplore{}, fmt.Errorf("GRAFANA_URL and LOKI_DATASOURCE must be set together; see config.yaml")
 	}
-	if grafanaURL == "" || datasource == "" {
-		return nil, fmt.Errorf("GRAFANA_URL and LOKI_DATASOURCE must be set together; see config.yaml")
-	}
-	return &lokiExplore{grafanaURL: strings.TrimSuffix(grafanaURL, "/"), datasource: datasource}, nil
+	return lokiExplore{grafanaURL: strings.TrimSuffix(grafanaURL, "/"), datasource: datasource}, nil
 }
 
 // commandURL is a Grafana Explore link to one command's lines, from the
-// moment it was issued so the init container's pull is in view too. The
-// collector mirrors each kaneo/<name> pod label as kaneo_<name>; stage is
-// a stream label and command is structured metadata, hence the filter.
-func (l *lokiExplore) commandURL(command *workerCommand) string {
-	if l == nil {
+// moment it was issued so the init container's pull is in view too.
+func (l lokiExplore) commandURL(command *workerCommand) string {
+	if l.grafanaURL == "" {
 		return ""
 	}
-	expr := fmt.Sprintf(`{kaneo_backend="%s", kaneo_stage="%s"} | kaneo_command="%s"`, jobBackend, command.Stage, command.ID)
-	from := "now-1h"
-	if !command.IssuedAt.IsZero() {
-		from = strconv.FormatInt(command.IssuedAt.UnixMilli(), 10)
-	}
+	// Backend and stage are stream labels; the collector keeps command as
+	// structured metadata, which LogQL filters after the selector.
+	expr := fmt.Sprintf(`{%s=%q, %s=%q} | %s=%q`, lokiLabel(backendLabel), jobBackend, lokiLabel(stageLabel), command.Stage, lokiLabel(commandLabel), command.ID)
+	// Explore's URL state, as Grafana's own share links encode it.
 	panes, err := json.Marshal(map[string]any{"a": map[string]any{
 		"datasource": l.datasource,
 		"queries":    []map[string]any{{"refId": "A", "datasource": map[string]string{"type": "loki", "uid": l.datasource}, "expr": expr}},
-		"range":      map[string]string{"from": from, "to": "now"},
+		"range":      map[string]string{"from": strconv.FormatInt(command.IssuedAt.UnixMilli(), 10), "to": "now"},
 	}})
 	if err != nil {
 		panic(err) // maps of strings always marshal

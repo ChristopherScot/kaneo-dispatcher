@@ -236,7 +236,7 @@ func TestStartNoteLinksTheCommandLogs(t *testing.T) {
 		t.Fatalf("command = %+v, %v", command, err)
 	}
 	if got := reportTo(t, f, command, "author-started"); got != 200 {
-		t.Fatalf("start: %d", got)
+		t.Fatalf("reportTo(author-started) = %d, want 200", got)
 	}
 	// The fixture seeds one empty comment; the start report's is the
 	// one the stub recorded as posted.
@@ -249,11 +249,11 @@ func TestStartNoteLinksTheCommandLogs(t *testing.T) {
 	if len(notes) != 1 || len(f.kaneo.artifacts) != 1 {
 		t.Fatalf("comments after the start report = %q (%d posted), want one", notes, len(f.kaneo.artifacts))
 	}
-	prefix := "Worker author started (command " + command.ID + "). Logs: https://grafana.example/explore?"
-	if !strings.HasPrefix(notes[0], prefix) {
-		t.Fatalf("note = %q, want prefix %q", notes[0], prefix)
+	headline, rawLink, found := strings.Cut(notes[0], " Logs: ")
+	if !found || headline != "Worker author started (command "+command.ID+")." || !strings.HasPrefix(rawLink, "https://grafana.example/explore?") {
+		t.Fatalf("note = %q, want the start headline and an Explore link", notes[0])
 	}
-	link, err := url.Parse(strings.TrimPrefix(notes[0], "Worker author started (command "+command.ID+"). Logs: "))
+	link, err := url.Parse(rawLink)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,17 +281,17 @@ func TestStartNoteLinksTheCommandLogs(t *testing.T) {
 // Without a Grafana to link, a plain start posts nothing; one of the two
 // settings without the other is refused rather than posting a broken link.
 func TestWorkerLogsSettingsComeTogether(t *testing.T) {
-	if got, err := newLokiExplore("", ""); got != nil || err != nil {
-		t.Errorf("unset = %+v, %v; want no link and no error", got, err)
+	unset, err := newLokiExplore("", "")
+	if err != nil || unset != (lokiExplore{}) {
+		t.Errorf("newLokiExplore(\"\", \"\") = %+v, %v; want the zero value and no error", unset, err)
 	}
 	for _, pair := range [][2]string{{"https://grafana.example", ""}, {"", "loki-uid"}} {
 		if _, err := newLokiExplore(pair[0], pair[1]); err == nil {
 			t.Errorf("newLokiExplore(%q, %q) accepted half a configuration", pair[0], pair[1])
 		}
 	}
-	var none *lokiExplore
-	if got := none.commandURL(&workerCommand{ID: "X", Stage: "author"}); got != "" {
-		t.Errorf("unconfigured link = %q, want none", got)
+	if got := unset.commandURL(&workerCommand{ID: "X", Stage: "author"}); got != "" {
+		t.Errorf("unconfigured commandURL = %q, want none", got)
 	}
 }
 

@@ -55,7 +55,7 @@ type dispatcher struct {
 	unclaimed      time.Duration                  // retry delay when no worker has started
 	jobs           typedbatchv1.JobInterface      // worker Jobs, named after their commands
 	workerImage    imageReader                    // the task image a worker Job runs
-	workerLogs     *lokiExplore                   // where a worker's retained log lines can be watched; nil posts no link
+	workerLogs     lokiExplore                    // where a worker's retained log lines can be watched
 	stateMaps      typedcorev1.ConfigMapInterface // the runtime ConfigMaps: workflows, commands, promotion
 	kaneoLimit     kaneoCooldown
 	sweepMu        sync.Mutex // prevent overlapping asynchronous sweeps
